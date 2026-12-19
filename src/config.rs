@@ -1,0 +1,255 @@
+use crate::sdr;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+pub const DRIVERS: [&str; 3] = ["hackrf", "rtlsdr", "airspy"];
+pub const LABELS: [&str; 3] = ["HackRF One", "RTL-SDR", "Airspy"];
+fn envpath(key: &str) -> PathBuf {
+    std::env::var_os(key).map(PathBuf::from).unwrap_or_default()
+}
+pub fn root() -> PathBuf {
+    envpath("LOCALAPPDATA").join("IridiumVoiceDecoder")
+}
+fn directory() -> PathBuf {
+    let places = [
+        envpath("ProgramFiles").join("SatDump"),
+        envpath("ProgramFiles").join("SatDump/bin"),
+    ];
+    places
+        .iter()
+        .find(|p| p.is_absolute() && p.join("hackrf.dll").is_file())
+        .cloned()
+        .unwrap_or_else(|| places[0].clone())
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub driver: usize,
+    pub index: u32,
+    pub freq: f64,
+    pub rate: u32,
+    /// Zero selects a suitable width for the chosen sample rate.
+    pub bandwidth: u32,
+    pub zoom: u32,
+    pub lna: u32,
+    pub vga: u32,
+    pub bias: bool,
+    pub drivers: String,
+    pub codec: String,
+    pub output: String,
+    pub minutes: u32,
+    pub packets: bool,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            driver: 0,
+            index: 0,
+            freq: 1624.0,
+            rate: 4_000_000,
+            bandwidth: 0,
+            zoom: 1,
+            lna: 32,
+            vga: 28,
+            bias: false,
+            minutes: 60,
+            packets: true,
+            drivers: directory().display().to_string(),
+            codec: envpath("LOCALAPPDATA")
+                .join("OnAir/codecs/onair-codec-iridium.dll")
+                .display()
+                .to_string(),
+            output: envpath("USERPROFILE")
+                .join("Documents/Iridium voice decoder")
+                .display()
+                .to_string(),
+        }
+    }
+}
+impl Settings {
+    pub fn load() -> Self {
+        let mut s: Self = std::fs::read(root().join("settings.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        s.driver = s.driver.min(2);
+        s.minutes = s.minutes.clamp(1, 720);
+        if !s.rates().contains(&s.rate) {
+            s.rate = s.rates()[0];
+        }
+        s.normalize_width();
+        if ![1, 2, 4, 8].contains(&s.zoom) {
+            s.zoom = 1;
+        }
+        if s.driver != 0 {
+            s.bias = false;
+        }
+        s.freq = s.freq.clamp(1616., 1626.5);
+        s
+    }
+    pub fn save(&self) -> Result<(), String> {
+        std::fs::create_dir_all(root()).map_err(|e| e.to_string())?;
+        let temp = root().join("settings.tmp");
+        std::fs::write(
+            &temp,
+            serde_json::to_vec_pretty(&self).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        std::fs::rename(temp, root().join("settings.json")).map_err(|e| e.to_string())
+    }
+    pub fn rates(&self) -> &'static [u32] {
+        match self.driver {
+            1 => &[
+                2_400_000, 1_024_000, 1_536_000, 1_800_000, 2_048_000, 2_560_000, 2_880_000,
+                3_200_000,
+            ],
+            2 => &[2_500_000, 3_000_000, 6_000_000, 10_000_000],
+            _ => &[
+                4_000_000, 2_000_000, 2_048_000, 2_500_000, 3_000_000, 5_000_000, 6_000_000,
+                8_000_000, 10_000_000, 12_000_000, 16_000_000, 20_000_000,
+            ],
+        }
+    }
+    pub fn widths(&self) -> impl Iterator<Item = u32> {
+        let choices: &[u32] = if self.driver == 0 {
+            &[
+                1_750_000, 2_500_000, 3_500_000, 5_000_000, 5_500_000, 6_000_000, 7_000_000,
+                8_000_000, 9_000_000, 10_000_000, 12_000_000, 14_000_000, 15_000_000, 20_000_000,
+            ]
+        } else {
+            &[
+                250_000, 500_000, 1_000_000, 1_500_000, 2_000_000, 2_500_000, 3_000_000, 4_000_000,
+                5_000_000, 6_000_000, 8_000_000,
+            ]
+        };
+        let limit = self.rate;
+        choices.iter().copied().filter(move |&w| w <= limit)
+    }
+    pub fn normalize_width(&mut self) {
+        if !self.widths().any(|w| w == self.bandwidth) {
+            self.bandwidth = 0;
+        }
+    }
+    pub fn width(&self) -> u32 {
+        if self.bandwidth != 0 {
+            return self.bandwidth;
+        }
+        if self.driver == 0 {
+            self.widths()
+                .filter(|w| *w < self.rate)
+                .last()
+                .unwrap_or(1_750_000)
+        } else {
+            self.rate
+        }
+    }
+    pub fn select(&mut self, driver: usize) {
+        self.driver = driver;
+        self.rate = self.rates()[0];
+        self.bandwidth = 0;
+        self.index = 0;
+        self.lna = 32;
+        self.vga = 28;
+        self.bias = false;
+    }
+    pub fn hardware(&self) -> sdr::Config {
+        let driver = DRIVERS[self.driver];
+        let dir = Path::new(self.drivers.trim());
+        let mut dll = dir.join(format!("{driver}.dll"));
+        let alt = dir.join(format!("lib{driver}.dll"));
+        if !dll.is_file() && alt.is_file() {
+            dll = alt;
+        }
+        sdr::Config {
+            driver: driver.into(),
+            dll,
+            index: self.index,
+            freq: (self.freq * 1_000_000.).round() as u64,
+            rate: self.rate,
+            bandwidth: self.width(),
+            lna: self.lna,
+            vga: self.vga,
+            bias: self.bias,
+        }
+    }
+}
+pub fn session_path(dir: &Path) -> Result<PathBuf, String> {
+    if !dir.is_absolute() {
+        return Err("Укажите полный путь к папке записей.".into());
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("Папка записей недоступна. {e}"))?;
+    let time = timestamp();
+    for i in 0..1000 {
+        let name = if i == 0 {
+            time.clone()
+        } else {
+            format!("{time}-{i:03}")
+        };
+        let path = dir.join(name);
+        match std::fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err("Не удалось создать папку сеанса.".into())
+}
+#[cfg(windows)]
+fn timestamp() -> String {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLocalTime(out: *mut u16);
+    }
+    let mut t = [0u16; 8];
+    unsafe { GetLocalTime(t.as_mut_ptr()) };
+    format!(
+        "{:04}-{:02}-{:02} {:02}-{:02}-{:02}",
+        t[0], t[1], t[3], t[4], t[5], t[6]
+    )
+}
+#[cfg(not(windows))]
+fn timestamp() -> String {
+    format!(
+        "{:?}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    )
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn supported_widths_and_tuning() {
+        let mut s = Settings::default();
+        assert_eq!(s.width(), 3_500_000);
+        s.freq = 1624.415;
+        assert_eq!(s.hardware().freq, 1_624_415_000);
+        for d in 0..3 {
+            s.select(d);
+            for &r in s.rates() {
+                s.rate = r;
+                s.bandwidth = 0;
+                assert!((1..=r).contains(&s.width()));
+                for w in s.widths() {
+                    s.bandwidth = w;
+                    assert_eq!(s.hardware().bandwidth, w);
+                    assert!(w <= r);
+                }
+            }
+        }
+    }
+    #[test]
+    fn changing_device_or_speed_resets_incompatible_options() {
+        let mut s = Settings {
+            bias: true,
+            bandwidth: 10_000_000,
+            ..Settings::default()
+        };
+        s.normalize_width();
+        assert_eq!(s.bandwidth, 0);
+        s.select(1);
+        assert!(!s.bias);
+        assert_eq!(s.width(), s.rate);
+    }
+}

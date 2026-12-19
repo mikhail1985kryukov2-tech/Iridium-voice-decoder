@@ -1,0 +1,100 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod brand;
+mod config;
+mod demod;
+mod engine;
+mod packet;
+mod sdr;
+mod spectrum;
+mod ui;
+mod voice;
+use config::Settings;
+use std::path::PathBuf;
+fn main() {
+    if let Err(message) = launch() {
+        let dir = config::root();
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join("error.log"), &message);
+        eprintln!("{message}");
+        if std::env::args_os().len() == 1 {
+            ui::alert(&message);
+        }
+        std::process::exit(1)
+    }
+}
+fn launch() -> Result<(), String> {
+    let mut args = std::env::args_os().skip(1);
+    let mut cfg = Settings::load();
+    let mode = args.next().unwrap_or_default();
+    let mode = mode.to_string_lossy();
+    if matches!(&*mode, "--capture" | "--probe" | "--decode") {
+        let out = PathBuf::from(args.next().ok_or("Укажите папку результата")?);
+        if !out.is_absolute() {
+            return Err("Укажите абсолютный путь".into());
+        }
+        std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+        cfg.output = out.display().to_string();
+        let job = (|| -> Result<serde_json::Value, String> {
+            let source = match &*mode {
+                "--probe" => {
+                    let c = cfg.hardware();
+                    return Ok(serde_json::json!({"devices":sdr::devices(&c.driver,&c.dll)?}));
+                }
+                "--decode" => engine::Source::Replay(args.next().ok_or("Укажите файл RDV")?.into()),
+                _ => {
+                    let seconds = args
+                        .next()
+                        .and_then(|v| v.to_string_lossy().parse::<u32>().ok())
+                        .filter(|s| (1..=43200).contains(s))
+                        .ok_or("Укажите время приёма в секундах")?;
+                    if let Some(raw) = args.next() {
+                        let center = raw
+                            .to_string_lossy()
+                            .parse::<u64>()
+                            .ok()
+                            .filter(|f| (1_616_000_000..=1_626_500_000).contains(f))
+                            .ok_or("Укажите частоту Iridium в Гц")?;
+                        let rate = args
+                            .next()
+                            .and_then(|s| s.to_string_lossy().parse().ok())
+                            .filter(|r| cfg.rates().contains(r))
+                            .ok_or("Недопустимая скорость SDR")?;
+                        cfg.freq = center as f64 / 1e6;
+                        cfg.rate = rate;
+                        let width = args
+                            .next()
+                            .and_then(|s| s.to_string_lossy().parse::<u32>().ok())
+                            .filter(|v| *v == 0 || cfg.widths().any(|w| w == *v))
+                            .ok_or("Недопустимая ширина полосы")?;
+                        cfg.bandwidth = width;
+                        if args.next().is_some() {
+                            return Err("Лишний параметр приёма".into());
+                        }
+                    }
+                    engine::Source::Radio(seconds)
+                }
+            };
+            let j = engine::start(cfg, source);
+            let session = j.task.join().map_err(|_| "Сбой обработки")??;
+            Ok(serde_json::json!({"dir":session.dir,"summary":session}))
+        })();
+        let result = match &job {
+            Ok(v) => v.clone(),
+            Err(e) => serde_json::json!({"error":e}),
+        };
+        let path = out.join("iridium-result.json");
+        std::fs::write(path, serde_json::to_vec_pretty(&result).unwrap())
+            .map_err(|e| e.to_string())?;
+        job?;
+        return Ok(());
+    }
+    let preview = if mode == "--preview" {
+        args.next().map(PathBuf::from)
+    } else {
+        None
+    };
+    if !mode.is_empty() && preview.as_ref().is_none_or(|p| !p.is_absolute()) {
+        return Err("Неизвестный параметр запуска или отсутствует полный путь для снимка".into());
+    }
+    ui::open(cfg, preview)
+}
