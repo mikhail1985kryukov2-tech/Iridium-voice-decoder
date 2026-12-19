@@ -132,6 +132,13 @@ fn unique_packets(mut frames: Vec<Frame>) -> Result<Vec<Packet>, String> {
     Ok(unique)
 }
 
+pub fn unique_frames(frames: Vec<Frame>) -> Result<Vec<Frame>, String> {
+    Ok(unique_packets(frames)?
+        .into_iter()
+        .map(|p| p.frame)
+        .collect())
+}
+
 fn group(frames: Vec<Frame>) -> Result<Vec<Vec<Packet>>, String> {
     // Match nearby carriers and slot timing. This does not identify a caller.
     let mut tracks: Vec<Vec<Packet>> = Vec::new();

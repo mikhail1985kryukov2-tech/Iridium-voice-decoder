@@ -103,7 +103,10 @@ pub fn write_frame(w: &mut impl Write, f: &Frame) -> std::io::Result<()> {
     w.write_all(&row)
 }
 
-fn record_count(len: u64) -> Result<usize, String> {
+pub fn stored_bytes(records: u64) -> u64 {
+    MAGIC.len() as u64 + records * RECORD as u64
+}
+pub fn record_count(len: u64) -> Result<usize, String> {
     let n = len
         .checked_sub(MAGIC.len() as u64)
         .ok_or("Неполный заголовок RDV")?;

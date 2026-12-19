@@ -4,7 +4,7 @@ authors = ["mikhail1985kryukov2-tech <kryukov-1985@yandex.ru>"]
 description = "Iridium voice decoder for Windows with live SDR spectrum and local WAV export"
 license = "MIT"
 repository = "https://github.com/mikhail1985kryukov2-tech/Iridium-voice-decoder"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 [dependencies]
 eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow"] }
@@ -14,7 +14,7 @@ serde = {version="1.0", features=["derive"]}
 serde_json = "1.0"
 hound = "3.5"
 png = "0.18"
-windows-sys = {version = "0.59", features = ["Win32_Foundation","Win32_UI_Controls_Dialogs","Win32_UI_WindowsAndMessaging","Win32_Media_Audio"]}
+windows-sys = {version = "0.59", features = ["Win32_Foundation","Win32_UI_Controls_Dialogs","Win32_UI_WindowsAndMessaging","Win32_Media_Audio","Win32_UI_Shell"]}
 [profile.release]
 strip = true
 opt-level = 2

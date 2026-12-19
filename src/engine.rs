@@ -6,6 +6,7 @@ use crate::{
 };
 use serde::Serialize;
 use std::{
+    collections::BTreeMap,
     fs::{self, File},
     io::Write,
     path::{Path, PathBuf},
@@ -20,12 +21,22 @@ use std::{
 
 #[derive(Default)]
 pub struct Meter {
+    pub directory: std::sync::OnceLock<PathBuf>,
     pub stop: Arc<AtomicBool>,
     pub ms: AtomicU64,
     pub bursts: AtomicU64,
     pub packets: AtomicU64,
     pub finishing: AtomicBool,
     pub packets_only: AtomicBool,
+}
+impl Meter {
+    fn open_directory(&self, root: &Path) -> Result<PathBuf, String> {
+        let dir = session_path(root)?;
+        self.directory
+            .set(dir.clone())
+            .map_err(|_| "Папка сеанса уже создана")?;
+        Ok(dir)
+    }
 }
 #[derive(Clone)]
 pub enum Source {
@@ -54,6 +65,8 @@ pub struct Output {
     pub capture_ms: u64,
     pub bursts: u64,
     pub packets: u64,
+    pub rdv_records: Option<u64>,
+    pub wav_frames: u64,
     pub clips: Vec<Clip>,
     pub wav_seconds: f64,
     pub excerpt: Option<Excerpt>,
@@ -62,6 +75,10 @@ pub struct Output {
     pub center_hz: u64,
     pub rate: u32,
     pub bandwidth_hz: u32,
+    /// Inclusive software filter limits. RDV files have no receiver settings.
+    pub capture_band_hz: Option<[u64; 2]>,
+    /// All accepted frames, including those that produce no audible clip.
+    pub packets_by_mhz: BTreeMap<u64, usize>,
 }
 impl Output {
     pub fn file(&self) -> Option<PathBuf> {
@@ -82,6 +99,23 @@ pub fn start(cfg: Settings, source: Source) -> Session {
 fn io(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
+
+fn capture_band(center_hz: u64, bandwidth_hz: u32) -> [u64; 2] {
+    let half = u64::from(bandwidth_hz) / 2;
+    [
+        center_hz.saturating_sub(half),
+        center_hz.saturating_add(half),
+    ]
+}
+
+fn count_by_mhz(frequencies: impl IntoIterator<Item = u64>) -> BTreeMap<u64, usize> {
+    let mut counts = BTreeMap::new();
+    for hz in frequencies {
+        *counts.entry(hz / 1_000_000).or_insert(0) += 1;
+    }
+    counts
+}
+
 fn run(
     cfg: Settings,
     source: Source,
@@ -104,19 +138,41 @@ fn run(
         Err(e) => return Err(e),
     };
     let root = Path::new(cfg.output.trim());
-    let (dir, frames, mut warning, kind) = match source {
+    // Give the UI the exact directory allocated for this job, including any
+    // suffix added for two sessions started during the same second.
+    let (dir, frames, mut warning, kind, rdv_records) = match source {
         Source::Replay(file) => {
             let v = packet::read_frames(&file)?;
-            m.packets.store(v.len() as u64, Ordering::Relaxed);
-            (session_path(root)?, v, None, String::from("rdv"))
+            let records = v.len() as u64;
+            let v = voice::unique_frames(v)?;
+            m.packets.store(v.len() as u64, Ordering::Release);
+            (
+                m.open_directory(root)?,
+                v,
+                None,
+                String::from("rdv"),
+                Some(records),
+            )
         }
         Source::Radio(seconds) => {
-            let dir = session_path(root)?;
+            let dir = m.open_directory(root)?;
             let (frames, warning) = capture(&hw, &dir, seconds, cfg.packets, m.clone(), spec)?;
-            (dir, frames, warning, hw.driver.clone())
+            let records = if cfg.packets {
+                let bytes = fs::metadata(dir.join("packets.rdv")).map_err(io)?.len();
+                let n = packet::record_count(bytes)?;
+                if n != frames.len() {
+                    return Err("Размер RDV не совпадает с числом записанных пакетов".into());
+                }
+                Some(n as u64)
+            } else {
+                None
+            };
+            (dir, frames, warning, hw.driver.clone(), records)
         }
     };
     m.finishing.store(true, Ordering::Release);
+    let packets = frames.len() as u64;
+    let packets_by_mhz = count_by_mhz(frames.iter().map(|frame| frame.hz));
     let clips = if let Some(e) = codec_error {
         let message = format!("Только пакеты. {e}");
         warning = Some(warning.map_or_else(|| message.clone(), |w| format!("{w} {message}")));
@@ -129,7 +185,9 @@ fn run(
     let output = Output {
         dir: dir.clone(),
         capture_ms: m.ms.load(Ordering::Acquire),
-        packets: m.packets.load(Ordering::Acquire),
+        packets,
+        rdv_records,
+        wav_frames: clips.iter().map(|clip| clip.frames as u64).sum(),
         bursts: m.bursts.load(Ordering::Acquire),
         clips,
         wav_seconds,
@@ -138,6 +196,8 @@ fn run(
         center_hz: if kind == "rdv" { 0 } else { hw.freq },
         bandwidth_hz: if kind == "rdv" { 0 } else { hw.bandwidth },
         rate: if kind == "rdv" { 0 } else { hw.rate },
+        capture_band_hz: (kind != "rdv").then(|| capture_band(hw.freq, hw.bandwidth)),
+        packets_by_mhz,
         source: kind,
     };
     fs::write(
@@ -146,6 +206,25 @@ fn run(
     )
     .map_err(io)?;
     Ok(output)
+}
+
+// The tail of each second overlaps the next block. Process the overlap
+// after both passes so a good detection on either side is retained.
+#[derive(Default)]
+struct Recent {
+    seen: std::collections::VecDeque<(f64, u64)>,
+}
+impl Recent {
+    fn first(&mut self, time: f64, hz: u64) -> bool {
+        while self.seen.front().is_some_and(|(t, _)| time - t >= 0.00028) {
+            self.seen.pop_front();
+        }
+        if self.seen.iter().any(|(_, freq)| freq.abs_diff(hz) < 1800) {
+            return false;
+        }
+        self.seen.push_back((time, hz));
+        true
+    }
 }
 
 fn capture(
@@ -167,37 +246,44 @@ fn capture(
     let (jobs, worker) = sync_channel::<(u64, Vec<u8>)>(6);
     let rate = hw.rate;
     let freq = hw.freq;
-    let half = hw.bandwidth as u64 / 2;
+    let [low, high] = capture_band(freq, hw.bandwidth);
     let count = m.clone();
     let decode = thread::spawn(move || -> Result<Vec<Frame>, String> {
         let mut all: Vec<Frame> = Vec::new();
-        for (start, buf) in worker {
-            let mut list = demod::demod(&buf, rate, freq);
-            list.sort_by(|a, b| a.time.total_cmp(&b.time));
-            for mut burst in list {
-                // Adjacent blocks share 20 ms. Give the first half to the earlier block.
-                if (start > 0 && burst.time < 0.010)
-                    || (buf.len() >= rate as usize * 2 + rate as usize / 25 && burst.time >= 1.010)
-                {
-                    continue;
+        let mut tail: Vec<demod::Burst> = Vec::new();
+        let mut radio = Recent::default();
+        let mut accepted = Recent::default();
+        // One final iteration flushes detections held back for the next block.
+        for block in worker.into_iter().map(Some).chain(std::iter::once(None)) {
+            let mut list = std::mem::take(&mut tail);
+            if let Some((start, buf)) = block {
+                let origin = start as f64 / rate as f64;
+                for mut burst in demod::demod(&buf, rate, freq) {
+                    if !(low..=high).contains(&burst.hz) {
+                        continue;
+                    }
+                    let overlap = burst.time >= 1.0;
+                    burst.time += origin;
+                    if overlap {
+                        tail.push(burst);
+                    } else {
+                        list.push(burst);
+                    }
                 }
-                if burst.hz.abs_diff(freq) > half {
-                    continue;
+            }
+            list.sort_by(|a, b| {
+                a.time
+                    .total_cmp(&b.time)
+                    .then_with(|| b.confidence.cmp(&a.confidence))
+            });
+            for burst in list {
+                if radio.first(burst.time, burst.hz) {
+                    count.bursts.fetch_add(1, Ordering::Release);
                 }
-                burst.time += start as f64 / rate as f64;
-                count.bursts.fetch_add(1, Ordering::Relaxed);
                 let Some(f) = packet::parse(&burst) else {
                     continue;
                 };
-                if all
-                    .iter()
-                    .rev()
-                    .take_while(|x| f.time - x.time < 0.05)
-                    .any(|x| (x.time - f.time).abs() < 0.00028 && x.hz.abs_diff(f.hz) < 1800)
-                {
-                    continue;
-                }
-                if !(1_615_000_000..=1_627_500_000).contains(&f.hz) {
+                if !accepted.first(f.time, f.hz) {
                     continue;
                 }
                 if all.len() >= packet::MAX_RECORDS {
@@ -207,7 +293,7 @@ fn capture(
                     packet::write_frame(w, &f).map_err(io)?;
                 }
                 all.push(f);
-                count.packets.fetch_add(1, Ordering::Release);
+                count.packets.store(all.len() as u64, Ordering::Release);
             }
         }
         if let Some(f) = file {
@@ -413,6 +499,67 @@ fn combine(dir: &Path, clips: &[Clip]) -> Result<(f64, Option<Excerpt>), String>
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn full_band_includes_both_limits() {
+        let [low, high] = capture_band(1_621_000_000, 10_000_000);
+        assert_eq!([low, high], [1_616_000_000, 1_626_000_000]);
+        let band = low..=high;
+        assert!(!band.contains(&1_615_999_999));
+        assert!(band.contains(&1_616_000_000));
+        assert!(band.contains(&1_626_000_000));
+        assert!(!band.contains(&1_626_000_001));
+        assert_eq!(
+            capture_band(1_624_000_000, 3_500_000),
+            [1_622_250_000, 1_625_750_000]
+        );
+    }
+
+    #[test]
+    fn packets_are_counted_by_whole_mhz_without_rounding() {
+        let counts = count_by_mhz([
+            1_616_000_000,
+            1_616_999_999,
+            1_617_000_000,
+            1_625_999_999,
+            1_626_000_000,
+        ]);
+        assert_eq!(
+            counts,
+            BTreeMap::from([(1616, 2), (1617, 1), (1625, 1), (1626, 1)])
+        );
+        assert_eq!(counts.values().sum::<usize>(), 5);
+        assert!(count_by_mhz([]).is_empty());
+    }
+
+    #[test]
+    fn overlap_counts_one_carrier_once_but_keeps_simultaneous_channels() {
+        let mut r = Recent::default();
+        let h = 1_623_720_000;
+        assert!(r.first(0.99995, h));
+        assert!(r.first(0.99997, h + 41_667));
+        assert!(!r.first(1.00002, h + 120));
+        assert!(!r.first(1.00004, h + 41_659));
+        assert!(r.first(1.08995, h - 200));
+    }
+    #[test]
+    fn directory_is_visible_before_capture_finishes() {
+        let m = Meter::default();
+        let base = std::env::temp_dir().join(format!(
+            "ivd folder {} {}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        assert!(m.directory.get().is_none());
+        let dir = m.open_directory(&base).unwrap();
+        assert_eq!(m.directory.get(), Some(&dir));
+        assert!(dir.is_dir());
+        assert!(!m.finishing.load(Ordering::Acquire));
+        std::fs::remove_dir(&dir).unwrap();
+        std::fs::remove_dir(&base).unwrap();
+    }
     #[test]
     fn short_or_empty_windows_are_not_offered() {
         assert_eq!(choose_window(&[]), None);

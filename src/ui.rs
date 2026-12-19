@@ -35,9 +35,53 @@ pub fn alert(s: &str) {
         );
     }
 }
+fn folder_path(path: &Path, create: bool) -> Result<Vec<u16>, String> {
+    if !path.is_absolute() {
+        return Err("Нужен полный путь к папке записей".into());
+    }
+    if create {
+        std::fs::create_dir_all(path).map_err(|e| e.to_string())?;
+    }
+    if !path.is_dir() {
+        return Err(format!("Папка не найдена · {}", path.display()));
+    }
+    let mut path: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .map(|c| if c == 47 { 92 } else { c })
+        .collect();
+    if path.contains(&0) {
+        return Err("Недопустимый путь".into());
+    }
+    path.push(0);
+    Ok(path)
+}
+
+fn open_directory(path: &Path, create: bool) -> Result<(), String> {
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+    let path = folder_path(path, create)?;
+    let op = wide("open");
+    // All buffers stay alive through the call. Pass the folder as one
+    // Unicode path, separate from command-line parameters.
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            path.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result as isize <= 32 {
+        return Err(format!("Проводник · ошибка {}", result as isize));
+    }
+    Ok(())
+}
+
 fn packets_dialog() -> Option<PathBuf> {
     let mut path = vec![0u16; 32768];
-    let filter = wide("Пакеты Iridium voice decoder (*.rdv)\0*.rdv\0");
+    let filter = wide("Пакеты Iridium (*.rdv)\0*.rdv\0");
     let mut f: OPENFILENAMEW = unsafe { std::mem::zeroed() };
     f.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
     f.lpstrFilter = filter.as_ptr();
@@ -72,8 +116,8 @@ pub fn open(cfg: Settings, preview: Option<PathBuf>) -> Result<(), String> {
     let opt = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_title("Iridium voice decoder")
-            .with_inner_size([1090., 754.])
-            .with_min_inner_size([880., 670.])
+            .with_inner_size([816., 472.])
+            .with_min_inner_size([680., 360.])
             .with_icon(icon()),
         ..Default::default()
     };
@@ -104,17 +148,24 @@ pub fn open(cfg: Settings, preview: Option<PathBuf>) -> Result<(), String> {
             v.panel_fill = BASE;
             v.extreme_bg_color = BASE;
             v.widgets.inactive.bg_fill = LINE;
+            v.widgets.inactive.weak_bg_fill = LINE;
+            v.widgets.hovered.weak_bg_fill = Color32::from_rgb(50, 71, 94);
+            v.widgets.active.weak_bg_fill = Color32::from_rgb(36, 87, 98);
+            v.widgets.open.weak_bg_fill = Color32::from_rgb(36, 87, 98);
+            v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT);
             v.widgets.hovered.bg_fill = Color32::from_rgb(47, 64, 84);
             v.selection.bg_fill = Color32::from_rgb(26, 104, 101);
             v.hyperlink_color = ACC;
             ctx.set_visuals(v);
             ctx.style_mut(|s| {
-                s.spacing.item_spacing = vec2(10., 9.);
-                s.spacing.button_padding = vec2(12., 7.);
+                s.spacing.item_spacing = vec2(7., 5.);
+                s.spacing.interact_size.y = 26.;
+                s.spacing.combo_height = 230.;
+                s.spacing.button_padding = vec2(9., 5.);
                 s.text_styles
-                    .insert(TextStyle::Body, FontId::proportional(15.));
+                    .insert(TextStyle::Body, FontId::proportional(14.));
                 s.text_styles
-                    .insert(TextStyle::Button, FontId::proportional(15.));
+                    .insert(TextStyle::Button, FontId::proportional(14.));
             });
             Ok(Box::new(Desk::new(cfg, preview)))
         }),
@@ -144,18 +195,26 @@ fn text(p: &Painter, pos: Pos2, s: impl ToString, size: f32, c: Color32) {
 fn right(p: &Painter, pos: Pos2, s: impl ToString, size: f32, c: Color32) {
     p.text(pos, Align2::RIGHT_CENTER, s, FontId::proportional(size), c);
 }
-fn panel(p: &Painter, r: Rect) {
-    p.rect_filled(r, 14., PANEL);
-    p.rect_stroke(r, 14., Stroke::new(1.0_f32, LINE), StrokeKind::Inside);
-}
 fn time(ms: u64) -> String {
     let t = ms / 1000;
     format!("{:02}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60)
+}
+fn rdv_size(packets: u64) -> String {
+    let b = crate::packet::stored_bytes(packets);
+    let s = if b < 1024 {
+        format!("{b} Б")
+    } else if b < 1024 * 1024 {
+        format!("{:.1} КБ", b as f64 / 1024.)
+    } else {
+        format!("{:.2} МБ", b as f64 / (1024. * 1024.))
+    };
+    format!("RDV {}", s.replace('.', ","))
 }
 fn mhz(hz: f64) -> String {
     format!("{hz:.3}").replace('.', ",")
 }
 fn key(ui: &mut Ui, r: Rect, title: &str, fill: Color32, fg: Color32, enabled: bool) -> bool {
+    let enabled = enabled && ui.is_enabled();
     let resp = ui.allocate_rect(
         r,
         if enabled {
@@ -171,12 +230,12 @@ fn key(ui: &mut Ui, r: Rect, title: &str, fill: Color32, fg: Color32, enabled: b
     } else {
         fill
     };
-    ui.painter().rect_filled(r, 9., bg);
+    ui.painter().rect_filled(r, 5., bg);
     ui.painter().text(
         r.center(),
         Align2::CENTER_CENTER,
         title,
-        FontId::proportional(16.),
+        FontId::proportional(14.),
         if enabled { fg } else { DIM },
     );
     if enabled {
@@ -227,29 +286,11 @@ impl Chart {
         self.count += 1;
         self.dirty = true;
     }
-    fn paint(&mut self, ui: &mut Ui, r: Rect, live: bool) {
+    fn paint(&mut self, ui: &mut Ui, r: Rect) {
         let p = ui.painter().clone();
-        panel(&p, r);
-        let x = r.left() + 19.;
-        text(&p, pos2(x, r.top() + 27.), "Спектр и водопад", 19., TEXT);
-        right(
-            &p,
-            pos2(r.right() - 20., r.top() + 27.),
-            if r.width() > 560. {
-                format!(
-                    "{} МГц   ·   обзор {} МГц",
-                    mhz(self.center),
-                    mhz(self.span / self.zoom as f64)
-                )
-            } else {
-                format!("{} МГц", mhz(self.center))
-            },
-            14.,
-            DIM,
-        );
         let a = Rect::from_min_max(
-            pos2(x + 29., r.top() + 59.),
-            r.right_bottom() - vec2(19., 34.),
+            pos2(r.left() + 34., r.top() + 10.),
+            r.right_bottom() - vec2(2., 24.),
         );
         let mid = a.top() + a.height() * 0.43;
         let view = self.span / self.zoom as f64;
@@ -304,7 +345,14 @@ impl Chart {
             p.hline(a.x_range(), yy, Stroke::new(1.0_f32, LINE));
             right(&p, pos2(a.left() - 7., yy), db, 11.5, DIM);
         }
-        let steps = if a.width() > 640. { 8 } else { 4 };
+        let full_view = (view - 12.).abs() < 1e-6 && (self.center - 1621.).abs() < 1e-6;
+        let steps = if full_view {
+            12
+        } else if a.width() > 675. {
+            8
+        } else {
+            4
+        };
         for i in 0..=steps {
             let u = i as f32 / steps as f32;
             let xx = a.left() + a.width() * u;
@@ -320,6 +368,9 @@ impl Chart {
                     },
                 ),
             );
+            if full_view && i % 2 == 0 && i != steps / 2 {
+                continue;
+            }
             let anchor = if i == 0 {
                 Align2::LEFT_CENTER
             } else if i == steps {
@@ -328,7 +379,7 @@ impl Chart {
                 Align2::CENTER_CENTER
             };
             p.text(
-                pos2(xx, a.bottom() + 16.),
+                pos2(xx, a.bottom() + 12.),
                 anchor,
                 mhz(freq(u)),
                 FontId::proportional(12.),
@@ -373,23 +424,11 @@ impl Chart {
                     TEXT,
                 );
             }
-        } else {
-            let msg = if live {
-                "Ожидание данных…"
-            } else {
-                "Нажмите «Начать приём», чтобы увидеть сигнал"
-            };
-            p.text(
-                pos2(a.center().x, (mid + a.bottom()) / 2.),
-                Align2::CENTER_CENTER,
-                msg,
-                FontId::proportional(15.),
-                DIM,
-            );
         }
+        right(&p, pos2(a.left() - 5., mid + 11.), "dBFS", 10.5, DIM);
+        right(&p, pos2(a.left() - 5., a.bottom() + 12.), "МГц", 11., DIM);
     }
 }
-
 struct Desk {
     cfg: Settings,
     draft: Settings,
@@ -398,6 +437,7 @@ struct Desk {
     chart: Chart,
     job: Option<Session>,
     output: Option<Output>,
+    last_dir: Option<PathBuf>,
     error: String,
     replay: bool,
     close: bool,
@@ -419,6 +459,7 @@ impl Desk {
             cfg,
             job: None,
             output: None,
+            last_dir: None,
             error: String::new(),
             replay: false,
             close: false,
@@ -438,6 +479,7 @@ impl Desk {
         self.replay = matches!(source, Source::Replay(_));
         self.error.clear();
         self.output = None;
+        self.last_dir = None;
         self.ms = 0;
         self.bursts = 0;
         self.packets = 0;
@@ -457,13 +499,15 @@ impl Desk {
         }
         let Some(job) = self.job.as_ref() else { return };
         self.ms = job.meter.ms.load(Ordering::Acquire);
-        self.bursts = job.meter.bursts.load(Ordering::Acquire);
         self.packets = job.meter.packets.load(Ordering::Acquire);
+        self.bursts = job.meter.bursts.load(Ordering::Acquire);
         for r in job.spectrum.try_iter() {
             self.chart.feed(r);
         }
         if job.task.is_finished() {
-            match self.job.take().unwrap().task.join() {
+            let job = self.job.take().unwrap();
+            self.last_dir = job.meter.directory.get().cloned();
+            match job.task.join() {
                 Ok(Ok(out)) => {
                     self.ms = out.capture_ms;
                     self.bursts = out.bursts;
@@ -472,9 +516,7 @@ impl Desk {
                     self.output = Some(out);
                 }
                 Ok(Err(e)) => self.error = e,
-                Err(_) => {
-                    self.error = "Обработка прервалась. Проверьте драйверы и папку записи.".into()
-                }
+                Err(_) => self.error = "Сбой обработки".into(),
             }
             if self.close {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -486,58 +528,111 @@ impl Desk {
         let mut visible = true;
         let mut apply = false;
         let mut import = false;
-        Window::new("Настройки приёма").open(&mut visible).anchor(Align2::CENTER_CENTER,Vec2::ZERO).resizable(false).collapsible(false).default_width(550.).vscroll(true).show(ctx,|ui|{
-            let s=&mut self.draft;
-            ui.set_min_width(525.);
-            ui.horizontal(|ui|{
-                ui.label("Приёмник");
-                for (i,name) in LABELS.iter().enumerate(){
-                    if ui.selectable_label(s.driver==i,*name).clicked() && s.driver!=i {s.select(i);self.dev_msg.clear();}
-                }
-            });
-            ui.horizontal(|ui|{
-                ui.label("Номер устройства");
-                if ui.add(DragValue::new(&mut s.index).range(0..=31)).changed(){s.bias=false;}
-                if ui.button("Найти устройства").clicked(){
-                    let hw=s.hardware();
-                    self.dev_msg=match sdr::devices(&hw.driver,&hw.dll){
-                        Ok(d) if d.is_empty()=>"Устройство не найдено".into(),
-                        Ok(d)=>d.join(", "),Err(e)=>e
-                    };
-                }
-            });
-            if !self.dev_msg.is_empty(){ui.colored_label(DIM,&self.dev_msg);}
-            if s.driver==0 && s.rate<8_000_000{ui.small("Для HackRF производитель рекомендует скорость от 8 Мвыб/с.");}
-            ui.horizontal(|ui|{
-                ui.label(if s.driver==0{"Усиление LNA, дБ"}else if s.driver==2{"Чувствительность"}else{"Усиление, дБ"});
-                let step=if s.driver==0{8.}else{1.};
-                ui.add(Slider::new(&mut s.lna,0..=40).step_by(step));
-            });
-            if s.driver==0{
-                ui.horizontal(|ui|{
-                    ui.label("Усиление VGA, дБ");
-                    ui.add(Slider::new(&mut s.vga,0..=62).step_by(2.));
+        Window::new("Настройки приёма")
+            .open(&mut visible)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .resizable(false)
+            .collapsible(false)
+            .default_width(506.)
+            .show(ctx, |ui| {
+                ui.set_width(506.);
+                ScrollArea::vertical()
+                    .max_height((ctx.screen_rect().height() - 112.).clamp(72., 320.))
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        let s = &mut self.draft;
+                        ui.horizontal(|ui| {
+                            ui.colored_label(DIM, "Приёмник");
+                            for (i, name) in LABELS.iter().enumerate() {
+                                let choice = ui.selectable_label(s.driver == i, *name);
+                                if choice.clicked() && s.driver != i {
+                                    s.select(i);
+                                    self.dev_msg.clear();
+                                }
+                                if i == 0 && s.driver == 0 && s.rate < 8_000_000 {
+                                    choice.on_hover_text(
+                                        "Для HackRF рекомендуется частота дискретизации от 8 Мвыб/с.",
+                                    );
+                                }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.colored_label(DIM, "Устройство №");
+                            if ui.add(DragValue::new(&mut s.index).range(0..=31)).changed() {
+                                s.bias = false;
+                            }
+                            if ui.button("Найти устройства").clicked() {
+                                let hw = s.hardware();
+                                self.dev_msg = match sdr::devices(&hw.driver, &hw.dll) {
+                                    Ok(d) if d.is_empty() => "Устройства не найдены".into(),
+                                    Ok(d) => d.join(", "),
+                                    Err(e) => e,
+                                };
+                            }
+                        });
+                        if !self.dev_msg.is_empty() {
+                            ui.add(Label::new(RichText::new(&self.dev_msg).small()).wrap());
+                        }
+                        ui.horizontal(|ui| {
+                            let (name, step) = match s.driver {
+                                0 => ("LNA, дБ", 8.),
+                                2 => ("Чувствительность", 1.),
+                                _ => ("Усиление, дБ", 1.),
+                            };
+                            ui.spacing_mut().slider_width = if s.driver == 0 { 109. } else { 248. };
+                            ui.colored_label(DIM, name);
+                            ui.add(Slider::new(&mut s.lna, 0..=40).step_by(step));
+                            if s.driver == 0 {
+                                ui.add_space(10.);
+                                ui.colored_label(DIM, "VGA, дБ");
+                                ui.add(Slider::new(&mut s.vga, 0..=62).step_by(2.));
+                            }
+                        });
+                        if s.driver == 0 {
+                            ui.checkbox(&mut s.bias, "Питание антенны от HackRF · 3,3 В, до 50 мА");
+                            ui.label(
+                                RichText::new("Только для совместимой антенны без внешнего питания.")
+                                    .small()
+                                    .color(if s.bias { RED } else { TEXT }),
+                            );
+                        }
+                        ui.separator();
+                        Grid::new("ivd_paths")
+                            .num_columns(2)
+                            .spacing([10., 5.])
+                            .show(ui, |ui| {
+                                for (name, path, tip) in [
+                                    ("DLL приёмников", &mut s.drivers, "Папка с DLL приёмников"),
+                                    ("Кодек OnAir", &mut s.codec, "Файл DLL кодека Iridium от OnAir"),
+                                    ("Папка записей", &mut s.output, "Папка для WAV и .rdv"),
+                                ] {
+                                    ui.colored_label(DIM, name).on_hover_text(tip);
+                                    ui.add(TextEdit::singleline(path).desired_width(355.));
+                                    ui.end_row();
+                                }
+                            });
+                        ui.checkbox(&mut s.packets, "Запись голосовых пакетов (.rdv)")
+                            .on_hover_text("56 байт на кадр. Поток I/Q на диск не записывается.");
+                        ui.horizontal_wrapped(|ui| {
+                            ui.colored_label(DIM, "Разработчик");
+                            ui.hyperlink_to("kryukov-1985@yandex.ru", "mailto:kryukov-1985@yandex.ru");
+                            ui.hyperlink_to("@khv15", "https://t.me/khv15");
+                        });
+                    });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Открыть .rdv").clicked() {
+                        import = true;
+                        apply = true;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let save = Button::new(RichText::new("Сохранить").color(BASE)).fill(ACC);
+                        if ui.add(save).clicked() {
+                            apply = true;
+                        }
+                    });
                 });
-                ui.checkbox(&mut s.bias,"Питать активную антенну от HackRF");
-                ui.small("Только для совместимой антенны без внешнего питания.");
-            }
-            ui.separator();
-            for (name,strval) in [("Папка с DLL приёмников",&mut s.drivers),("Кодек Iridium от OnAir",&mut s.codec),("Папка записей",&mut s.output)]{
-                ui.label(name);ui.add(TextEdit::singleline(strval).desired_width(520.));
-            }
-            ui.checkbox(&mut s.packets,"Сохранять файл голосовых пакетов .rdv рядом с WAV");
-            ui.small("Записи остаются на этом компьютере. Используйте только для разрешённых сеансов.");
-            ui.horizontal_wrapped(|ui|{
-                ui.small("Разработчик");
-                ui.hyperlink_to("kryukov-1985@yandex.ru","mailto:kryukov-1985@yandex.ru");
-                ui.hyperlink_to("@khv15","https://t.me/khv15");
             });
-            ui.separator();
-            ui.horizontal(|ui|{
-                if ui.button("Открыть .rdv").clicked(){import=true;apply=true;}
-                if ui.add(Button::new(RichText::new("Сохранить").color(BASE)).fill(ACC)).clicked(){apply=true;}
-            });
-        });
         if apply {
             if let Err(e) = self.draft.save() {
                 self.dev_msg = e;
@@ -555,19 +650,19 @@ impl Desk {
         }
         self.settings = visible;
     }
+
     fn tuning(&mut self, ui: &mut Ui, r: Rect, busy: bool) {
         let p = ui.painter().clone();
-        panel(&p, r);
-        let x = r.left() + 18.;
+        let x = r.left();
         let y = r.top();
-        let width = r.width() - 36.;
+        let width = r.width() + 7.;
         let s = &mut self.cfg;
         let old = (s.freq, s.rate, s.bandwidth);
         let old_zoom = s.zoom;
         let col = |from: f32, to: f32| {
             Rect::from_min_size(
-                pos2(x + from * width, y + 33.),
-                vec2((to - from) * width - 10., 35.),
+                pos2(x + from * width, y + 19.),
+                vec2((to - from) * width - 7., 27.),
             )
         };
         for (u, label) in [
@@ -577,14 +672,14 @@ impl Desk {
             (0.68, "Полоса, МГц"),
             (0.875, "Масштаб"),
         ] {
-            text(&p, pos2(x + u * width, y + 18.), label, 13.5, DIM);
+            text(&p, pos2(x + u * width, y + 8.), label, 12.5, DIM);
         }
         let presets = [
+            ("Весь 1616–1626", 1621.0, 12_000_000, 10_000_000),
             ("Приём 1624", 1624.0, 4_000_000, 3_500_000),
             ("Нижняя часть", 1618.0, 8_000_000, 5_000_000),
             ("Середина", 1621.0, 8_000_000, 5_000_000),
             ("Верхняя часть", 1624.0, 8_000_000, 5_000_000),
-            ("Обзор 1616–1626", 1621.0, 12_000_000, 10_000_000),
             ("Обзор 1621,8", 1621.8, 12_000_000, 10_000_000),
             ("Узкий 1624,415", 1624.415, 2_048_000, 1_750_000),
         ];
@@ -629,20 +724,20 @@ impl Desk {
             ] {
                 text(
                     &p,
-                    pos2(x + u * width, y + 50.),
+                    pos2(x + u * width, y + 32.),
                     v,
-                    16.,
+                    14.,
                     if u == 0. { ACC } else { TEXT },
                 );
             }
         } else {
             ui.scope_builder(UiBuilder::new().max_rect(col(0., 0.265)), |ui| {
                 ComboBox::from_id_salt("preset")
-                    .width(ui.available_width() - 5.)
+                    .width(ui.available_width())
                     .selected_text(preset_name)
                     .show_ui(ui, |ui| {
                         for (i, (label, f, r, w)) in presets.into_iter().enumerate() {
-                            if s.driver != 0 && ![1, 2, 3, 6].contains(&i) {
+                            if s.driver != 0 && ![2, 3, 4, 6].contains(&i) {
                                 continue;
                             }
                             let (f, rate, b) = profile(f, r, w);
@@ -661,13 +756,16 @@ impl Desk {
                                 s.freq = f;
                                 s.rate = rate;
                                 s.bandwidth = b;
+                                if i == 0 {
+                                    s.zoom = 1;
+                                }
                             }
                         }
                     });
             });
             ui.scope_builder(UiBuilder::new().max_rect(col(0.265, 0.47)), |ui| {
                 ui.add_sized(
-                    [ui.available_width() - 6., 32.],
+                    [ui.available_width(), 26.],
                     DragValue::new(&mut s.freq)
                         .range(1616.0..=1626.5)
                         .speed(0.001)
@@ -681,13 +779,11 @@ impl Desk {
                         })
                         .custom_formatter(|v, _| format!("{v:.6}").replace('.', ",")),
                 )
-                .on_hover_text(
-                    "Щёлкните для ввода или тяните мышью. Диапазон от 1616 до 1626,5 МГц.",
-                );
+                .on_hover_text("1616–1626,5 МГц");
             });
             ui.scope_builder(UiBuilder::new().max_rect(col(0.47, 0.68)), |ui| {
                 ComboBox::from_id_salt("rate")
-                    .width(ui.available_width() - 6.)
+                    .width(ui.available_width())
                     .selected_text(rate_string)
                     .show_ui(ui, |ui| {
                         for &v in s.rates() {
@@ -702,7 +798,7 @@ impl Desk {
             });
             ui.scope_builder(UiBuilder::new().max_rect(col(0.68, 0.875)), |ui| {
                 ComboBox::from_id_salt("width")
-                    .width(ui.available_width() - 6.)
+                    .width(ui.available_width())
                     .selected_text(width_string)
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut s.bandwidth, 0, "Авто");
@@ -731,7 +827,6 @@ impl Desk {
         let changed = old != (s.freq, s.rate, s.bandwidth);
         if changed {
             self.chart = Chart::new(s);
-            self.replay = false;
         }
         if changed || old_zoom != s.zoom {
             self.chart.zoom = s.zoom as usize;
@@ -744,75 +839,53 @@ impl Desk {
     }
 
     fn controls(&mut self, ui: &mut Ui, r: Rect) {
+        let p = ui.painter().clone();
+        let x = r.left();
+        let y = r.center().y;
         let running = self.job.is_some();
         let ending = self.job.as_ref().is_some_and(|j| {
             j.meter.finishing.load(Ordering::Acquire) || j.meter.stop.load(Ordering::Acquire)
         });
-        let p = ui.painter().clone();
-        panel(&p, r);
-        let x = r.left() + 20.;
-        let end = r.right() - 20.;
-        let w = end - x;
-        let y = r.top();
-        let rate = if self.preview.is_some() {
-            12.0
+        let capture = running && !self.replay;
+        let button = |left, w| Rect::from_min_size(pos2(left, y - 14.), vec2(w, 28.));
+        let title = if ending {
+            "Сохранение"
+        } else if capture {
+            "Остановить"
+        } else if running {
+            "Декодирование"
         } else {
-            (self.cfg.minutes * 60) as f64
+            "Начать приём"
         };
-        let fraction = (self.ms as f64 / (rate * 1000.)).clamp(0., 1.) as f32;
-        text(
-            &p,
-            pos2(x, y + 29.),
-            if self.replay {
-                "Файл пакетов"
+        if key(
+            ui,
+            button(x, 115.),
+            title,
+            if running { RED } else { ACC },
+            BASE,
+            !ending && (!running || capture),
+        ) {
+            if let Some(j) = &self.job {
+                j.meter.stop.store(true, Ordering::Release);
             } else {
-                LABELS[self.cfg.driver]
-            },
-            20.,
-            TEXT,
-        );
-        if self.cfg.bias && !self.replay {
-            right(&p, pos2(end, y + 29.), "Bias-T", 14., ACC);
+                self.begin(Source::Radio(self.cfg.minutes * 60));
+            }
         }
-        text(
-            &p,
-            pos2(x, y + 58.),
-            if self.replay {
-                "Локальное декодирование"
-            } else {
-                "Iridium  /  L-диапазон"
-            },
-            14.,
-            DIM,
-        );
-        p.hline(x..=end, y + 82., Stroke::new(1.0_f32, LINE));
-        let action_y = r.bottom() - 70.;
-        let space = (action_y - y - 90.) / 5.;
-        text(
-            &p,
-            pos2(x, y + 90. + space * 0.52),
-            "Длительность",
-            14.,
-            DIM,
-        );
-        let mr = Rect::from_min_size(
-            pos2(end - 117., y + 90. + space * 0.52 - 15.),
-            vec2(117., 32.),
-        );
+        let minutes = format!("{} мин", self.cfg.minutes);
         if running {
             let duration = if self.replay {
-                "—".to_string()
+                "RDV"
             } else if self.preview.is_some() {
-                "12 с".to_string()
+                "12 с"
             } else {
-                format!("{} мин", self.cfg.minutes)
+                &minutes
             };
-            right(&p, pos2(end, y + 90. + space * 0.52), duration, 16., TEXT);
+            text(&p, pos2(x + 132., y), duration, 14., DIM);
         } else {
-            ui.scope_builder(UiBuilder::new().max_rect(mr), |ui| {
+            ui.scope_builder(UiBuilder::new().max_rect(button(x + 122., 89.)), |ui| {
                 ComboBox::from_id_salt("duration")
-                    .width(116.)
-                    .selected_text(format!("{} мин", self.cfg.minutes))
+                    .width(89.)
+                    .selected_text(minutes)
                     .show_ui(ui, |ui| {
                         for d in [1, 5, 10, 15, 20, 30, 60, 90, 120, 180, 240] {
                             if ui
@@ -827,264 +900,258 @@ impl Desk {
                     });
             });
         }
-        let ty = y + 90. + space * 1.6;
         p.text(
-            pos2(x, ty),
+            pos2(x + 222., y),
             Align2::LEFT_CENTER,
             time(self.ms),
-            FontId::monospace(35.),
-            TEXT,
+            FontId::monospace(17.),
+            if capture { ACC } else { TEXT },
         );
-        let bar = Rect::from_min_size(pos2(x, ty + space * 0.65), vec2(w, 5.));
-        p.rect_filled(bar, 3., LINE);
-        p.rect_filled(
-            Rect::from_min_size(bar.min, vec2(w * fraction, 5.)),
-            3.,
-            ACC,
-        );
-        for (i, (a, b)) in [
-            ("Радиопосылки", self.bursts),
-            ("Голосовые кадры", self.packets),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let line = y + 90. + space * (3.0 + i as f32);
-            text(&p, pos2(x, line), a, 15., DIM);
-            right(&p, pos2(end, line), b, 19., if i == 1 { ACC } else { TEXT });
+        p.vline(x + 317., y - 10.0..=y + 10.0, Stroke::new(1.0_f32, LINE));
+        text(&p, pos2(x + 330., y), LABELS[self.cfg.driver], 14., TEXT);
+        if self.cfg.bias {
+            text(&p, pos2(x + 419., y), "Bias-T", 12.5, ACC);
         }
-        let action = Rect::from_min_size(pos2(x, action_y), vec2(w, 49.));
-        if key(
-            ui,
-            action,
-            if ending {
-                "Сохранение…"
-            } else if running {
-                "Остановить"
-            } else {
-                "Начать приём"
-            },
-            if running { RED } else { ACC },
-            BASE,
-            !ending,
-        ) {
-            if let Some(j) = &self.job {
-                j.meter.stop.store(true, Ordering::Release);
-            } else {
-                self.begin(Source::Radio(self.cfg.minutes * 60));
-            }
-        }
-    }
-    fn footer(&mut self, ui: &mut Ui, r: Rect) {
-        let p = ui.painter().clone();
-        panel(&p, r);
-        let x = r.left() + 19.;
-        let y = r.center().y;
-        let out = self.output.as_ref();
-        let file = out.and_then(Output::file);
-        let excerpt = out.and_then(|o| o.excerpt.as_ref());
-        let mut note = if self.cfg.packets {
-            "Сохраним пакеты, а при наличии звука и файл WAV.".into()
-        } else {
-            "Если удастся декодировать звук, сохраним его в WAV.".into()
-        };
-        let mut title = String::from("Запись и декодирование");
-        if let Some(o) = out {
-            if file.is_some() {
-                title = "Iridium.wav".into();
-                note = format!(
-                    "{}  ·  Серий со звуком — {}",
-                    time((o.wav_seconds * 1000.).round() as u64),
-                    o.clips.len()
-                );
-                if let Some(e) = excerpt {
-                    title = format!("{} МГц  ·  {:.1} с", mhz(e.freq as f64 / 1e6), e.seconds)
-                        .replace('.', ",");
-                    note = format!(
-                        "Весь WAV  {}  ·  Серий {}",
-                        time((o.wav_seconds * 1000.).round() as u64),
-                        o.clips.len()
-                    );
-                }
-            } else {
-                title = "Нет звука для WAV".into();
-                note = "Недостаточно последовательных голосовых кадров.".into();
-            }
-        }
-        if self.job.is_some() {
-            title = if self.replay {
-                "Декодирование записи"
-            } else {
-                "Обработка сигнала"
-            }
-            .into();
-            note = "При наличии звука WAV появится после завершения.".into();
-        }
-        if self
-            .job
-            .as_ref()
-            .is_some_and(|j| j.meter.packets_only.load(Ordering::Acquire))
-        {
-            title = "Запись пакетов без звука".into();
-            note = "Кодек OnAir недоступен. Откройте .rdv после его установки.".into();
-        }
-        if !self.error.is_empty() {
-            title = "Проверьте параметры".into();
-            note = self.error.clone();
-        }
-        let limit = if excerpt.is_some() {
-            r.right() - 503.
-        } else if file.is_some() {
-            r.right() - 345.
-        } else {
-            r.right() - 195.
-        };
-        let part = p.with_clip_rect(Rect::from_min_max(
-            pos2(x, r.top()),
-            pos2(limit, r.bottom()),
-        ));
-        text(
-            &part,
-            pos2(x, y - 15.),
-            title,
-            18.,
-            if self.error.is_empty() { TEXT } else { RED },
-        );
-        text(&part, pos2(x, y + 13.), &note, 14., DIM);
-        if !self.error.is_empty() {
-            ui.allocate_rect(part.clip_rect(), Sense::hover())
-                .on_hover_text(note);
-        }
-        if let (Some(path), Some(result)) = (file, out) {
-            let listen = Rect::from_min_size(pos2(r.right() - 327., y - 20.), vec2(127., 40.));
-            let mut select = None;
-            if self.playing.is_some() {
-                if key(ui, listen, "Стоп", RED, BASE, true) {
-                    play(None);
-                    self.playing = None;
-                }
-            } else {
-                if let Some(e) = excerpt {
-                    let short =
-                        Rect::from_min_size(pos2(r.right() - 485., y - 20.), vec2(144., 40.));
-                    if key(ui, short, "Фрагмент", ACC, BASE, true) {
-                        select = Some((result.dir.join("Excerpt.wav"), e.seconds));
-                    }
-                }
-                let (label, bg, fg) = if excerpt.is_some() {
-                    ("Весь WAV", LINE, TEXT)
-                } else {
-                    ("Слушать", ACC, BASE)
-                };
-                if key(ui, listen, label, bg, fg, true) {
-                    select = Some((path, result.wav_seconds));
-                }
-            }
-            if let Some((path, duration)) = select {
-                if play(Some(&path)) {
-                    self.playing = Some(Instant::now() + Duration::from_secs_f64(duration));
-                } else {
-                    self.error = "Windows не удалось воспроизвести WAV".into();
-                }
-            }
-        }
-        let folder = out
-            .map(|x| x.dir.clone())
-            .unwrap_or_else(|| PathBuf::from(&self.cfg.output));
-        let fr = Rect::from_min_size(pos2(r.right() - 185., y - 20.), vec2(166., 40.));
-        if key(ui, fr, "Открыть папку", LINE, TEXT, true) {
-            if let Err(e) = std::fs::create_dir_all(&folder).and_then(|_| {
-                std::process::Command::new("explorer.exe")
-                    .arg(&folder)
-                    .spawn()
-            }) {
-                self.error = e.to_string();
-            }
-        }
-    }
-
-    fn page(&mut self, ui: &mut Ui) {
-        let area = ui.max_rect().shrink2(vec2(24., 20.));
-        let p = ui.painter().clone();
-        let top = area.left_top();
-        let y = top.y + 22.;
-        for (i, h) in [9., 21., 32., 16., 24., 10.].into_iter().enumerate() {
-            p.rect_filled(
-                Rect::from_center_size(pos2(top.x + 4. + 6. * i as f32, y), vec2(3.8, h)),
-                2.,
-                ACC,
-            );
-        }
-        text(&p, pos2(top.x + 49., y), "Iridium voice decoder", 26., TEXT);
-        let busy = self.job.is_some();
-        let active = busy && self.ms > 0;
-        let label = if self
-            .job
-            .as_ref()
-            .is_some_and(|j| j.meter.finishing.load(Ordering::Acquire))
-        {
-            "Сохранение"
-        } else if self.replay && busy {
-            "Декодирование"
-        } else if active {
-            "Приём"
-        } else if busy {
-            "Запуск…"
-        } else if !self.error.is_empty() {
-            "Ошибка"
+        let right_edge = r.right() - 108.;
+        let (state, color) = if !self.error.is_empty() {
+            ("Ошибка", RED)
+        } else if ending {
+            ("WAV", ACC)
+        } else if self.replay && running {
+            ("RDV", ACC)
+        } else if capture && self.ms == 0 {
+            ("Запуск", DIM)
+        } else if capture {
+            ("Приём", ACC)
+        } else if self.playing.is_some() {
+            ("Звук", ACC)
         } else if self.output.is_some() {
-            "Завершено"
+            ("Готово", ACC)
         } else {
-            "Ожидание"
+            ("Готов", DIM)
         };
-        let secondary = if !self.error.is_empty() {
-            RED
-        } else if busy || self.output.is_some() {
-            ACC
-        } else {
-            DIM
-        };
-        let status_x = area.right() - 168.;
-        let galley = p.layout_no_wrap(label.to_string(), FontId::proportional(15.), secondary);
-        p.circle_filled(
-            pos2(status_x - galley.size().x - 12., y + 1.),
-            4.,
-            secondary,
-        );
-        right(&p, pos2(status_x, y), label, 15., secondary);
+        right(&p, pos2(right_edge, y), state, 13., color);
+        let size = p
+            .layout_no_wrap(state.into(), FontId::proportional(13.), color)
+            .size()
+            .x;
+        p.circle_filled(pos2(right_edge - size - 8., y), 3., color);
         if key(
             ui,
-            Rect::from_center_size(pos2(area.right() - 68., y), vec2(136., 39.)),
+            button(r.right() - 96., 96.),
             "Настройки",
             LINE,
             TEXT,
-            !busy,
+            !running,
         ) {
             self.draft = self.cfg.clone();
             self.dev_msg.clear();
             self.settings = true;
         }
-        self.tuning(
-            ui,
-            Rect::from_min_max(
-                pos2(area.left(), area.top() + 60.),
-                pos2(area.right(), area.top() + 142.),
-            ),
-            busy,
-        );
-        let bottom = Rect::from_min_max(pos2(area.left(), area.bottom() - 92.), area.max);
-        let ctl = Rect::from_min_max(
-            pos2(area.right() - 278., area.top() + 158.),
-            pos2(area.right(), bottom.top() - 16.),
-        );
-        let chart = Rect::from_min_max(
-            pos2(area.left(), ctl.top()),
-            pos2(ctl.left() - 16., ctl.bottom()),
-        );
-        self.chart.paint(ui, chart, busy && !self.replay);
-        self.controls(ui, ctl);
-        self.footer(ui, bottom);
+        let elapsed = if self.preview.is_some() {
+            12_000.
+        } else {
+            self.cfg.minutes as f32 * 60_000.
+        };
+        p.hline(r.x_range(), r.bottom(), Stroke::new(1.0_f32, LINE));
+        if capture {
+            let end = x + (self.ms as f32 / elapsed).min(1.) * r.width();
+            p.hline(x..=end, r.bottom(), Stroke::new(2.0_f32, ACC));
+        }
     }
+
+    fn folder(&self) -> Option<&Path> {
+        if let Some(job) = &self.job {
+            return job.meter.directory.get().map(PathBuf::as_path);
+        }
+        self.output
+            .as_ref()
+            .map(|o| o.dir.as_path())
+            .or(self.last_dir.as_deref())
+            .or_else(|| Some(Path::new(self.cfg.output.trim())))
+    }
+
+    fn footer(&mut self, ui: &mut Ui, r: Rect) {
+        let p = ui.painter().clone();
+        let y = r.center().y;
+        let x = r.left();
+        let mut edge = r.right();
+        let mut button = |width: f32| {
+            let a = Rect::from_min_size(pos2(edge - width, y - 13.), vec2(width, 26.));
+            edge -= width + 6.;
+            a
+        };
+        let folder_button = button(119.);
+        let open_folder = key(
+            ui,
+            folder_button,
+            "Открыть папку",
+            LINE,
+            TEXT,
+            self.folder().is_some(),
+        );
+        if let Some(dir) = self.folder() {
+            ui.interact(folder_button, Id::new("folder_path"), Sense::hover())
+                .on_hover_text(dir.display().to_string());
+        }
+        let mut import = false;
+        if self.job.is_none() {
+            import = key(ui, button(55.), "RDV…", LINE, TEXT, true);
+        }
+        let mut note = String::new();
+        let mut audio = None;
+        let mut stop = false;
+        if let Some(result) = &self.output {
+            if let Some(path) = result.file() {
+                note = format!("WAV  {:.1} с", result.wav_seconds).replace('.', ",");
+                if self.playing.is_some() {
+                    stop = key(ui, button(66.), "Стоп", RED, BASE, true);
+                } else {
+                    let short = result.excerpt.as_ref();
+                    let (title, bg, fg) = if short.is_some() {
+                        ("Весь WAV", LINE, TEXT)
+                    } else {
+                        ("Слушать", ACC, BASE)
+                    };
+                    if key(ui, button(83.), title, bg, fg, true) {
+                        audio = Some((path, result.wav_seconds));
+                    }
+                    if let Some(e) = short {
+                        if key(ui, button(94.), "Фрагмент", ACC, BASE, true) {
+                            audio = Some((result.dir.join("Excerpt.wav"), e.seconds));
+                        }
+                        note = format!("{} МГц", mhz(e.freq as f64 / 1e6));
+                    }
+                }
+            } else if self.packets == 0 {
+                note = "Нет голосовых кадров".into();
+            } else {
+                note = "Нет звука".into();
+            }
+        }
+        if let Some(j) = &self.job {
+            note = if j.meter.packets_only.load(Ordering::Acquire) {
+                format!("{} · нет кодека", rdv_size(self.packets))
+            } else if self.replay {
+                "RDV → WAV".into()
+            } else if self.cfg.packets && self.ms > 0 {
+                rdv_size(self.packets)
+            } else if self.packets == 0 {
+                "Поиск голоса".into()
+            } else {
+                "Приём VOC".into()
+            };
+        }
+        if !self.error.is_empty() {
+            note = self.error.clone();
+        }
+        if open_folder {
+            if let Some(dir) = self.folder() {
+                let create = self.output.is_none() && self.job.is_none() && self.last_dir.is_none();
+                if let Err(e) = open_directory(dir, create) {
+                    self.error = e;
+                }
+            }
+        }
+        if import {
+            if let Some(f) = packets_dialog() {
+                self.begin(Source::Replay(f));
+                return;
+            }
+        }
+        if stop {
+            play(None);
+            self.playing = None;
+        }
+        if let Some((path, duration)) = audio {
+            if play(Some(&path)) {
+                self.playing = Some(Instant::now() + Duration::from_secs_f64(duration));
+            } else {
+                self.error = "Ошибка воспроизведения WAV".into();
+            }
+        }
+        let mut cursor = x;
+        let out = self.output.as_ref();
+        let radio = if self.replay {
+            (
+                "RDV",
+                out.and_then(|o| o.rdv_records).unwrap_or(self.packets),
+                TEXT,
+                "Записей в исходном RDV",
+            )
+        } else {
+            ("Посылки", self.bursts, TEXT, "Радиопосылки без повторов")
+        };
+        let voc = (
+            "Голос",
+            self.packets,
+            ACC,
+            "Проверенные голосовые кадры без повторов",
+        );
+        let wav = out.map(|o| {
+            (
+                "В WAV",
+                o.wav_frames,
+                TEXT,
+                "Кадры в звуковых файлах без учёта пауз",
+            )
+        });
+        for (name, value, color, tip) in [Some(radio), Some(voc), wav].into_iter().flatten() {
+            let label = p.text(
+                pos2(cursor, y),
+                Align2::LEFT_CENTER,
+                name,
+                FontId::proportional(13.),
+                DIM,
+            );
+            let qty = p.text(
+                pos2(label.right() + 6., y),
+                Align2::LEFT_CENTER,
+                value,
+                FontId::monospace(14.),
+                color,
+            );
+            ui.allocate_rect(label.union(qty), Sense::hover())
+                .on_hover_text(tip);
+            cursor = qty.right() + 12.;
+        }
+        if !note.is_empty() && edge > cursor + 6. {
+            let bounds = Rect::from_min_max(pos2(cursor, r.top()), pos2(edge, r.bottom()));
+            let fg = if self.error.is_empty() { DIM } else { RED };
+            let galley = p.layout_no_wrap(note.clone(), FontId::proportional(13.), fg);
+            if !self.error.is_empty() || bounds.width() >= galley.size().x {
+                p.with_clip_rect(bounds).galley(
+                    pos2(cursor, y - galley.size().y * 0.5),
+                    galley.clone(),
+                    fg,
+                );
+            }
+            if galley.size().x > bounds.width() {
+                ui.allocate_rect(bounds, Sense::hover()).on_hover_text(note);
+            }
+        }
+    }
+
+    fn page(&mut self, ui: &mut Ui) {
+        let area = ui.max_rect().shrink2(vec2(10., 0.));
+        let row = |start: f32, height: f32| {
+            Rect::from_min_size(
+                pos2(area.left(), area.top() + start),
+                vec2(area.width(), height),
+            )
+        };
+        self.controls(ui, row(0., 44.));
+        self.tuning(ui, row(48., 46.), self.job.is_some());
+        let plot = Rect::from_min_max(area.min + vec2(0., 94.), area.max - vec2(0., 41.));
+        self.chart.paint(ui, plot);
+        ui.painter().hline(
+            area.x_range(),
+            area.bottom() - 41.,
+            Stroke::new(1.0_f32, LINE),
+        );
+        self.footer(ui, row(area.height() - 41., 41.));
+    }
+
     fn preview(&mut self, ctx: &Context) {
         let Some(file) = self.preview.as_ref() else {
             return;
@@ -1142,8 +1209,7 @@ impl eframe::App for Desk {
                 if f.extension().is_some_and(|s| s.eq_ignore_ascii_case("rdv")) {
                     self.begin(Source::Replay(f));
                 } else {
-                    self.error =
-                        "Перетащите файл пакетов Iridium voice decoder с расширением .rdv".into();
+                    self.error = "Нужен файл .rdv".into();
                 }
             }
         }
@@ -1166,5 +1232,52 @@ impl eframe::App for Desk {
             j.meter.stop.store(true, Ordering::Release);
             let _ = j.task.join();
         }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rdv_size_matches_disk_layout() {
+        assert_eq!(crate::packet::stored_bytes(39), 2192);
+        for n in [0, 1, 39, 165, 245, crate::packet::MAX_RECORDS as u64] {
+            assert_eq!(
+                crate::packet::record_count(crate::packet::stored_bytes(n)).unwrap() as u64,
+                n
+            );
+        }
+        assert_eq!(rdv_size(0), "RDV 8 Б");
+        assert_eq!(rdv_size(39), "RDV 2,1 КБ");
+    }
+    #[test]
+    fn explorer_paths_handle_spaces_and_cyrillic() {
+        let folder = std::env::temp_dir().join(format!("Приём {}  09-30-02", std::process::id()));
+        let raw = folder.to_string_lossy().replace('\\', "/");
+        assert!(folder_path(&folder, false).is_err());
+        let path = folder_path(Path::new(&raw), true).unwrap();
+        assert_eq!(path, wide(&folder.to_string_lossy()));
+        assert!(folder_path(Path::new("relative"), true).is_err());
+        std::fs::remove_dir(&folder).unwrap();
+    }
+    #[test]
+    fn session_folder_wins_over_default() {
+        let mut desk = Desk::new(Settings::default(), None);
+        assert_eq!(desk.folder(), Some(Path::new(&desk.cfg.output)));
+        let dest = PathBuf::from(r"C:\Приём\2026-02-21 21-55-33");
+        let meter = std::sync::Arc::new(engine::Meter::default());
+        let (_, spectrum) = std::sync::mpsc::channel();
+        let task = std::thread::spawn(|| Err("SDR".into()));
+        desk.job = Some(Session {
+            meter: meter.clone(),
+            spectrum,
+            task,
+        });
+        assert_eq!(desk.folder(), None);
+        meter.directory.set(dest.clone()).unwrap();
+        assert_eq!(desk.folder(), Some(dest.as_path()));
+        let job = desk.job.take().unwrap();
+        desk.last_dir = job.meter.directory.get().cloned();
+        assert!(job.task.join().unwrap().is_err());
+        assert_eq!(desk.folder(), Some(dest.as_path()));
     }
 }
