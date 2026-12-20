@@ -29,7 +29,8 @@ fn unknown(label: &str) -> bool {
 fn rank(label: &str) -> u8 {
     match label {
         PEAK => 0,
-        "IBC" | "IMS" | "IRA" | "GSM · TSC" => 2,
+        "IBC" | "IMS" | "IRA" | "ITL" | "GSM · TSC" => 2,
+        "ACARS" | "GDB" | "Часть GDB" => 4,
         "Голос" | "SBD" | "SMS" | "MSG" | "Сигн. SMS" | "Часть CP" => 4,
         _ if unknown(label) => 1,
         _ => 3,
@@ -38,7 +39,7 @@ fn rank(label: &str) -> u8 {
 fn paint_color(label: &str) -> Color32 {
     match label {
         "Голос" => ACC,
-        "SMS" | "MSG" | "SBD" | "Сигн. SMS" | "Часть CP" => {
+        "ACARS" | "GDB" | "Часть GDB" | "SMS" | "MSG" | "SBD" | "Сигн. SMS" | "Часть CP" => {
             Color32::from_rgb(206, 173, 255)
         }
         "IMS" | "IBC" | "IRA" => Color32::from_rgb(121, 192, 255),
@@ -54,7 +55,11 @@ fn explanation(label: &str) -> &'static str {
         "Голос" => "Подтверждённый голосовой кадр",
         "IBC" => "Служебное вещание спутника",
         "Заг. IBC" => "Проверены системные поля IBC, кадр неполный",
-        "IRA" => "Оповещение сети Iridium · проверен заголовок",
+        "IRA" => "Положение спутника или центра луча · карта IRA",
+        "ITL" => "Время и положение · проверка PRS v2",
+        "ACARS" => "Авиационная связь через SBD · CRC и чётность проверены",
+        "GDB" => "Собрана передача Iridium Burst",
+        "Часть GDB" => "Сегмент Iridium Burst · CRC-16",
         "ISY" => "Синхронизация канала Iridium",
         "IIP" => "Пакетные данные · CRC-24",
         "GSM · TSC" => "Совпадение структуры GSM · услуга и источник неизвестны",
@@ -77,7 +82,12 @@ fn explanation(label: &str) -> &'static str {
         "MSG" => "Собран текст пейджинга",
         "Заг. SBD" => "Заголовок SBD",
         "Доступ SBD" => "Служебный доступ SBD",
-        "SBD" => "Подтверждён сегмент данных SBD",
+        "SBD" => "Собрано полное сообщение SBD",
+        "Часть SBD" => "Сегмент составного сообщения SBD",
+        "SBD без начала" => "Нет первого сегмента SBD",
+        "Повтор SBD" => "Повтор уже принятого сегмента SBD",
+        "Конфликт SBD" => "Неоднозначная последовательность SBD",
+        "Ошибка SBD" => "Не удалось проверить структуру SBD",
         PEAK => "Спектральный всплеск, тип неизвестен",
         _ if pulse(label) => "Период повторения импульсов, источник не установлен",
         _ => "Радиосигнал",
@@ -344,7 +354,14 @@ impl Labels {
                 (0., "Частота, МГц"),
                 (122., "Время"),
                 (203., "Тип"),
-                (314., "Нажмите строку, чтобы закрепить метку"),
+                (
+                    314.,
+                    if hdr.width() < 594. {
+                        "Нажмите, чтобы закрепить"
+                    } else {
+                        "Нажмите строку, чтобы закрепить метку"
+                    },
+                ),
             ] {
                 text(
                     ui.painter(),
@@ -376,7 +393,16 @@ impl Labels {
                             color,
                         );
                         text(&p, at(122.), time(m.ms), 12., DIM);
-                        text(&p, at(203.), m.label, 13., color);
+                        text(
+                            &p.with_clip_rect(Rect::from_min_max(
+                                rect.min,
+                                pos2(rect.left() + 309., rect.bottom()),
+                            )),
+                            at(203.),
+                            m.label,
+                            13.,
+                            color,
+                        );
                         text(&p, at(314.), explanation(m.label), 12.5, TEXT);
                         if res.clicked() {
                             clicked = Some(t.id)

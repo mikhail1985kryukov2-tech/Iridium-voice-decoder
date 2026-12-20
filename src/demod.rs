@@ -4,8 +4,9 @@
 use rustfft::{num_complex::Complex32 as C, Fft, FftPlanner};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
+pub mod itl;
 pub mod pulse;
-mod ring;
+pub mod ring;
 
 const BAUD: f32 = 25_000.;
 const CHANNEL_RATE: f32 = 200_000.;

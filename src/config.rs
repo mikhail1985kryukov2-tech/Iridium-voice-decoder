@@ -31,6 +31,8 @@ fn directory() -> PathBuf {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    /// One user tuning per receiver family, independent of gain and power.
+    pub favorites: [Option<crate::presets::Tuning>; 3],
     pub driver: usize,
     pub index: u32,
     pub freq: f64,
@@ -47,10 +49,14 @@ pub struct Settings {
     pub minutes: u32,
     pub packets: bool,
     pub messages: bool,
+    pub export_sbd: bool,
+    pub export_network: bool,
+    pub export_gdb: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            favorites: [None; 3],
             driver: 0,
             index: 0,
             freq: 1624.0,
@@ -63,6 +69,9 @@ impl Default for Settings {
             minutes: 60,
             packets: true,
             messages: false,
+            export_sbd: false,
+            export_network: false,
+            export_gdb: false,
             drivers: directory().display().to_string(),
             codec: envpath("LOCALAPPDATA")
                 .join("OnAir/codecs/onair-codec-iridium.dll")
@@ -242,6 +251,7 @@ mod tests {
         );
         assert!(cfg.packets);
         assert!(!cfg.messages);
+        assert!(!cfg.export_sbd && !cfg.export_network && !cfg.export_gdb);
     }
     #[test]
     fn supported_widths_and_tuning() {

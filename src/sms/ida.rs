@@ -5,6 +5,7 @@ use crate::{demod::Burst, packet};
 #[derive(Default)]
 pub(super) struct Link {
     pub headers: u64,
+    pub sbd_lost: u64,
     pub class: (&'static str, &'static str),
     pub(super) fragment: Option<(u8, bool, usize)>,
     seen: Vec<(f64, u64)>,
@@ -43,6 +44,16 @@ pub(super) struct Frame {
 }
 
 impl Link {
+    pub fn expire(&mut self, now: f64) {
+        self.chains.retain(|c| {
+            let keep = (0.0..=0.28).contains(&(now - c.last));
+            if !keep && c.data.first() == Some(&0x76) {
+                self.sbd_lost += 1;
+            }
+            keep
+        });
+    }
+
     pub(super) fn read(&mut self, b: &Burst) -> Option<Frame> {
         self.fragment = None;
         self.class = ("", "Кадр данных");
@@ -61,18 +72,20 @@ impl Link {
 
     pub(super) fn append(&mut self, b: &Burst, f: Frame) -> Option<Vec<u8>> {
         self.class = ("", "Кадр данных");
-        self.chains
-            .retain(|c| (0.0..3.0).contains(&(b.time - c.last)));
-        if f.seq == 0
-            && f.more
-            && self.chains.iter().any(|c| {
-                c.next == 1
-                    && c.hz.abs_diff(b.hz) <= 900
-                    && b.time - c.last < 1.0
-                    && c.data == f.data
-            })
-        {
-            return None;
+        // IDA continuation slots are 90 ms apart. A stale partial packet
+        // must never claim a later, unrelated continuation on this channel.
+        self.expire(b.time);
+        if f.seq == 0 && f.more {
+            if let Some(c) = self
+                .chains
+                .iter_mut()
+                .find(|c| c.next == 1 && c.hz.abs_diff(b.hz) <= 900 && c.data == f.data)
+            {
+                c.last = b.time;
+                c.hz = b.hz;
+                self.class = category(&f.data);
+                return None;
+            }
         }
         let mut candidates = self
             .chains
@@ -82,8 +95,13 @@ impl Link {
             .map(|(i, _)| i);
         let first = candidates.next();
         if candidates.next().is_some() {
-            self.chains
-                .retain(|c| c.hz.abs_diff(b.hz) > 900 || c.next != f.seq);
+            self.chains.retain(|c| {
+                let keep = c.hz.abs_diff(b.hz) > 900 || c.next != f.seq;
+                if !keep && c.data.first() == Some(&0x76) {
+                    self.sbd_lost += 1;
+                }
+                keep
+            });
             return None;
         }
         let mut data = if let Some(i) = first {
@@ -104,7 +122,9 @@ impl Link {
         // Keep only SMS-DELIVER and downlink SBD. For SBD the actual
         // segment length is checked after the final IDA fragment.
         let length = match data[0] {
-            0x76 if data.get(1).is_none_or(|x| (8..=10).contains(x)) && data.len() <= 267 => None,
+            0x76 if data.get(1).is_none_or(|x| matches!(x, 5 | 8..=10)) && data.len() <= 267 => {
+                None
+            }
             x if x & 15 == 9
                 && data.get(1).is_none_or(|&b| b == 1)
                 && data.get(3).is_none_or(|&b| b == 1) =>
@@ -132,7 +152,7 @@ impl Link {
             return None;
         }
         if self.chains.len() >= 64 {
-            self.chains.remove(0);
+            self.sbd_lost += u64::from(self.chains.remove(0).data.first() == Some(&0x76));
         }
         self.chains.push(Chain {
             last: b.time,
@@ -240,6 +260,37 @@ fn decode(bits: &[u8]) -> Option<Frame> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sbd_continuation_must_have_a_recent_first_slot() {
+        let b = |time| Burst {
+            time,
+            hz: 1_622_000_000,
+            confidence: 100,
+            bits: String::new(),
+        };
+        let first = || Frame {
+            seq: 0,
+            more: true,
+            data: vec![0x76, 8, 0x26, 0, 1, 1, 0, 0, 0, 0x10, 1, 1],
+        };
+        let last = || Frame {
+            seq: 1,
+            more: false,
+            data: vec![20],
+        };
+        let mut link = Link::default();
+        link.append(&b(0.), first());
+        assert!(link.append(&b(0.45), last()).is_none());
+        assert_eq!(link.sbd_lost, 1);
+        link.append(&b(1.), first());
+        link.append(&b(1.18), first());
+        let data = link.append(&b(1.36), last()).unwrap();
+        assert_eq!(data.len(), 13);
+        link.append(&b(2.), first());
+        link.expire(f64::INFINITY);
+        assert_eq!(link.sbd_lost, 2);
+    }
 
     #[test]
     fn crc_ccitt_false_check_value() {

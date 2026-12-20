@@ -5,7 +5,7 @@ use crate::demod::Burst;
 use std::{collections::hash_map::RandomState, hash::BuildHasher};
 
 mod ida;
-mod sbd;
+pub(crate) mod sbd;
 
 #[cfg(test)]
 mod tests;
@@ -14,9 +14,7 @@ mod tests;
 pub struct Sms {
     pub frames: u64,
     pub parts: u64,
-    pub sbd_segments: u64,
-    pub sbd_bytes: u64,
-    pub sbd_single: u64,
+    pub sbd_packet: Option<Vec<u8>>,
     link: ida::Link,
     hashes: RandomState,
     pending: Vec<Pending>,
@@ -42,6 +40,14 @@ impl Sms {
     pub fn headers(&self) -> u64 {
         self.link.headers
     }
+    pub fn lost_sbd_fragments(&mut self, elapsed: f64) -> u64 {
+        // The last part of each input buffer is held for overlap resolution.
+        // Only flush the remaining IDA chains at the actual end of a capture.
+        if elapsed.is_infinite() {
+            self.link.expire(elapsed);
+        }
+        self.link.sbd_lost
+    }
     pub fn class(&self) -> (&'static str, &'static str) {
         self.link.class
     }
@@ -57,15 +63,12 @@ impl Sms {
     }
     pub fn ingest(&mut self, burst: &Burst) -> Option<String> {
         self.delivery = None;
+        self.sbd_packet = None;
         let frame = self.link.read(burst)?;
         self.frames += 1;
         let packet = self.link.append(burst, frame)?;
         if packet.first() == Some(&0x76) {
-            if let Some((bytes, single)) = sbd::segment(&packet) {
-                self.sbd_segments += 1;
-                self.sbd_bytes += bytes as u64;
-                self.sbd_single += u64::from(single);
-            }
+            self.sbd_packet = Some(packet);
             return None;
         }
         let part = parse(&packet, &self.hashes)?;

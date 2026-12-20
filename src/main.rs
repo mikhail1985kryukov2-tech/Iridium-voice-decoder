@@ -1,15 +1,19 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod acars;
 mod brand;
 mod broadcast;
 mod config;
 mod demod;
 mod engine;
+mod gdb;
 mod markers;
 mod messages;
 mod monitor;
 mod packet;
 mod pager;
 mod peaks;
+mod ppp;
+mod presets;
 mod sdr;
 mod sms;
 mod spectrum;
@@ -38,7 +42,12 @@ fn launch() -> Result<(), String> {
     let mode = mode.to_string_lossy();
     if matches!(
         &*mode,
-        "--capture" | "--receive-messages" | "--probe" | "--decode"
+        "--capture"
+            | "--receive-messages"
+            | "--probe"
+            | "--decode"
+            | "--sbd-replay"
+            | "--pcap-replay"
     ) {
         let out = PathBuf::from(args.next().ok_or("Укажите папку результата")?);
         if !out.is_absolute() {
@@ -53,6 +62,25 @@ fn launch() -> Result<(), String> {
                     return Ok(serde_json::json!({"devices":sdr::devices(&c.driver,&c.dll)?}));
                 }
                 "--decode" => engine::Source::Replay(args.next().ok_or("Укажите файл RDV")?.into()),
+                "--sbd-replay" | "--pcap-replay" => {
+                    let path = PathBuf::from(args.next().ok_or("Укажите bursts.pcap")?);
+                    if !path.is_absolute() {
+                        return Err("Укажите полный путь к PCAP".into());
+                    }
+                    cfg.export_network = false;
+                    cfg.export_sbd = false;
+                    let only_sbd = mode == "--sbd-replay";
+                    for opt in args.by_ref() {
+                        if opt == "--export-sbd" && !cfg.export_sbd {
+                            cfg.export_sbd = true
+                        } else if !only_sbd && opt == "--export-network" && !cfg.export_network {
+                            cfg.export_network = true
+                        } else {
+                            return Err("Неизвестный параметр повтора PCAP".into());
+                        }
+                    }
+                    engine::Source::Pcap(path, only_sbd)
+                }
                 _ => {
                     if mode == "--receive-messages" {
                         cfg.messages = true;
@@ -103,6 +131,24 @@ fn launch() -> Result<(), String> {
         job?;
         return Ok(());
     }
+    if matches!(&*mode, "--preview-pcap" | "--preview-map") {
+        let path = PathBuf::from(args.next().ok_or("Укажите PNG")?);
+        let source = PathBuf::from(args.next().ok_or("Укажите bursts.pcap")?);
+        if !path.is_absolute()
+            || path
+                .extension()
+                .is_none_or(|x| !x.eq_ignore_ascii_case("png"))
+            || !source.is_absolute()
+            || !source.is_file()
+            || path.exists()
+            || args.next().is_some()
+        {
+            return Err("Для снимка нужен новый PNG и абсолютный путь к PCAP".into());
+        }
+        cfg.export_network = false;
+        cfg.export_sbd = false;
+        return ui::open(cfg, Some(path), Some((source, mode == "--preview-map")));
+    }
     let preview = if mode == "--preview" {
         args.next().map(PathBuf::from)
     } else {
@@ -111,5 +157,5 @@ fn launch() -> Result<(), String> {
     if !mode.is_empty() && preview.as_ref().is_none_or(|p| !p.is_absolute()) {
         return Err("Неизвестный параметр запуска или отсутствует полный путь для снимка".into());
     }
-    ui::open(cfg, preview)
+    ui::open(cfg, preview, None)
 }

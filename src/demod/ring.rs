@@ -29,6 +29,28 @@ pub(super) fn decode(
         return None;
     }
     let (correction, bits, confidence) = decisions(&symbols, cap)?;
+    if super::itl::has_header(bits.as_bytes()) {
+        // The first 48 symbols after the UW are the time/location pilot.
+        // Match all 384 subsequent symbols before assigning an ITL label.
+        const LONG: usize = SYMBOLS + 384;
+        if lock.start + (LONG - 1) * SPS + pulse.len() / 2 >= lock.mixed.len() {
+            return None;
+        }
+        let mut full = [C::default(); LONG];
+        full[..SYMBOLS].copy_from_slice(&symbols);
+        for (i, p) in full.iter_mut().enumerate().skip(SYMBOLS) {
+            *p = matched(&lock.mixed, pulse, lock.start + i * SPS)
+                * C::from_polar(1., -lock.residual * i as f32);
+        }
+        let (corr, raw, quality) = decisions(&full, cap)?;
+        super::itl::decode(raw.as_bytes())?;
+        return Some((
+            lock.start,
+            lock.offset + (lock.residual + corr) * BAUD / TAU,
+            raw,
+            quality,
+        ));
+    }
     if confidence < 80 || !valid_header(bits.as_bytes()) {
         return None;
     }
@@ -37,11 +59,13 @@ pub(super) fn decode(
 }
 
 pub(super) fn valid_header(raw: &[u8]) -> bool {
-    let Some(header) = raw.strip_prefix(RAW_UW.as_bytes()) else {
-        return false;
-    };
+    fields(raw).is_some()
+}
+
+fn fields(raw: &[u8]) -> Option<u64> {
+    let header = raw.strip_prefix(RAW_UW.as_bytes())?;
     if header.len() != HEADER_BITS || !header.iter().all(|b| matches!(b, b'0' | b'1')) {
-        return false;
+        return None;
     }
     // In RAW order each six-bit group carries a dibit of lane 2, then
     // lane 1, then lane 0. The earliest group carries the two lowest bits.
@@ -55,12 +79,53 @@ pub(super) fn valid_header(raw: &[u8]) -> bool {
     let mut budget = 2;
     let mut fields = 0u64;
     for word in lanes {
-        let Some(clean) = checked(word, &mut budget) else {
-            return false;
-        };
+        let clean = checked(word, &mut budget)?;
         fields = (fields << 21) | u64::from(clean >> 11);
     }
-    plausible(fields)
+    plausible(fields).then_some(fields)
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+pub struct Position {
+    pub satellite: u8,
+    pub beam: u8,
+    pub orbit: bool,
+    pub lat: f64,
+    pub lon: f64,
+    pub altitude_km: f64,
+    pub subband: u8,
+}
+
+pub fn position(raw: &[u8]) -> Option<Position> {
+    coordinates(fields(raw.get(..120)?)?)
+}
+
+fn coordinates(f: u64) -> Option<Position> {
+    if !plausible(f) {
+        return None;
+    }
+    let axis = |k: u32| (((f >> k & 4095) as i32 ^ 2048) - 2048) as f64 * 4.;
+    let (x, y, z) = (axis(38), axis(26), axis(14));
+    let rho = x.hypot(y);
+    let orbit = rho.hypot(z) > 6800.;
+    let mut lat = z.atan2(rho);
+    // Convert approximate ECEF to geodetic WGS84, including the polar limit.
+    let a = 6378.137;
+    let e2 = 0.00669437999014;
+    let n = |phi: f64| a / (1. - e2 * phi.sin().powi(2)).sqrt();
+    for _ in 0..5 {
+        lat = (z + e2 * n(lat) * lat.sin()).atan2(rho);
+    }
+    let altitude_km = rho * lat.cos() + z * lat.sin() - a * a / n(lat);
+    Some(Position {
+        satellite: (f >> 56) as u8,
+        beam: ((f >> 50) & 63) as u8,
+        orbit,
+        lat: lat.to_degrees(),
+        lon: y.atan2(x).to_degrees(),
+        altitude_km,
+        subband: (f & 31) as u8,
+    })
 }
 
 fn plausible(fields: u64) -> bool {
@@ -92,6 +157,11 @@ mod tests {
         let fields = (16u64 << 56) | (37 << 50) | (48 << 7) | 7;
         let orbit = fields | (1396 << 38) | (711 << 26) | (862 << 14);
         assert!(plausible(orbit));
+        let p = coordinates(orbit).unwrap();
+        assert!(p.orbit && (p.lon - 26.99).abs() < 0.1 && (p.lat - 29.).abs() < 0.4);
+        assert_eq!((p.satellite, p.beam, p.subband), (16, 37, 7));
+        let pole = coordinates(fields | ((4096 - 1594) << 14)).unwrap();
+        assert!(!pole.orbit && (pole.lat + 90.).abs() < 1e-8);
         assert!(plausible(fields | (1594 << 38)));
         assert!(plausible(fields | ((4096 - 1594) << 14)));
         assert!(!plausible(fields));

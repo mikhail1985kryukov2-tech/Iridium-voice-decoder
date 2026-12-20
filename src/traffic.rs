@@ -20,7 +20,7 @@ fn crc24(bytes: &[u8]) -> u32 {
     state
 }
 
-fn valid_iip(bytes: &[u8; 39]) -> bool {
+pub fn valid_iip(bytes: &[u8; 39]) -> bool {
     // The four header bytes must sum to 0xff with end-around carry.
     // Processing the entire frame, including its FCS, gives a fixed residue.
     let sum: u16 = bytes[..4].iter().copied().map(u16::from).sum();

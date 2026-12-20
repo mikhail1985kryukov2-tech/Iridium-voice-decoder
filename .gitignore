@@ -21,6 +21,10 @@ messages-status.*
 messages.txt
 messages.csv
 data.csv
+sbd.csv
+*.bin
+!/assets/itl-v2.bin
+protocols.jsonl
 markers.csv
 .env*
 .vscode/

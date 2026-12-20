@@ -3,6 +3,8 @@
 //! writer receives verified SMS segments with their original addresses.
 use crate::{demod::Burst, pager::Pager, sms::Sms};
 use serde::Serialize;
+mod protocols;
+mod sbd;
 use std::{
     collections::VecDeque,
     fs::{self, OpenOptions},
@@ -14,15 +16,29 @@ use std::{
 #[derive(Default, Copy, Clone, Debug, Serialize)]
 pub struct Totals {
     pub ibc_frames: u64,
+    pub itl_frames: u64,
+    pub ira_orbit: u64,
+    pub ira_beams: u64,
+    pub acars_blocks: u64,
+    pub acars_pings: u64,
+    pub acars_parity_failed: u64,
+    pub ppp_frames: u64,
+    pub ppp_lcp: u64,
+    pub ppp_ipcp: u64,
+    pub ipv4: u64,
+    pub gdb_parts: u64,
+    pub gdb_complete: u64,
+    pub gdb_invalid: u64,
     pub ira_frames: u64,
     pub isy_frames: u64,
     pub iip_frames: u64,
     pub sms_signals: u64,
     pub ida_candidates: u64,
     pub ida_frames: u64,
-    pub sbd_segments: u64,
-    pub sbd_bytes: u64,
-    pub sbd_single: u64,
+    pub sbd_ida_lost: u64,
+    pub sbd_replayed: u64,
+    #[serde(flatten)]
+    pub sbd: crate::sms::sbd::Stats,
     pub sms_parts: u64,
     pub sms: u64,
     pub simplex_bursts: u64,
@@ -36,16 +52,19 @@ pub struct Totals {
 impl Totals {
     pub fn data(&self) -> u64 {
         self.ibc_frames
+            + self.itl_frames
             + self.ida_frames
             + self.ims_frames
             + self.ira_frames
             + self.isy_frames
             + self.iip_frames
+            + self.sbd_replayed
     }
     pub fn complete(&self) -> u64 {
-        self.sms + self.pages
+        self.sms + self.pages + self.sbd.sbd_complete + self.gdb_complete
     }
 }
+#[derive(Clone)]
 pub struct Entry {
     pub ms: u64,
     pub hz: u64,
@@ -54,15 +73,29 @@ pub struct Entry {
 }
 #[derive(Default)]
 pub struct Inbox {
+    pub export_sbd: bool,
     pub stats: Totals,
     pub entries: VecDeque<Entry>,
     pub error: Option<String>,
     pub data: VecDeque<Entry>,
+    pub sbd_events: VecDeque<Entry>,
+    pub events: VecDeque<Entry>,
+    pub map: VecDeque<(u64, crate::demod::ring::Position)>,
 }
 pub type Shared = Arc<Mutex<Inbox>>;
 pub struct Collector {
     phone: Sms,
+    receiver: crate::sms::sbd::Receiver,
+    export_sbd: bool,
+    sbd_info: Option<serde_json::Value>,
+    sbd_pdu: Option<String>,
     pager: Pager,
+    pub protocol_info: Option<serde_json::Value>,
+    pub export_network: bool,
+    pub export_gdb: bool,
+    ppp: crate::ppp::Streams,
+    pub epoch_us: u64,
+    save_events: bool,
     shared: Shared,
     dir: PathBuf,
     stats: Totals,
@@ -130,10 +163,24 @@ impl Collector {
     pub fn service(&self) -> &'static str {
         self.phone.class().0
     }
-    pub fn new(dir: &Path, shared: Shared) -> Self {
+    pub fn new(dir: &Path, shared: Shared, export_sbd: bool) -> Self {
+        shared.lock().unwrap().export_sbd = export_sbd;
         Self {
             phone: Sms::default(),
+            receiver: Default::default(),
+            export_sbd,
+            sbd_info: None,
+            sbd_pdu: None,
             pager: Pager::default(),
+            protocol_info: None,
+            export_network: false,
+            export_gdb: false,
+            ppp: Default::default(),
+            epoch_us: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_micros() as u64,
+            save_events: true,
             shared,
             dir: dir.to_owned(),
             stats: Totals::default(),
@@ -151,15 +198,24 @@ impl Collector {
             if inbox.data.len() >= 200 {
                 inbox.data.pop_front();
             }
-            inbox.data.push_back(Entry {
+            let entry = Entry {
                 ms,
                 hz,
                 kind,
                 text: detail,
-            });
+            };
+            if (kind == "SBD" || kind == "IDA") && self.sbd_info.is_some() {
+                if inbox.sbd_events.len() >= 200 {
+                    inbox.sbd_events.pop_front();
+                }
+                inbox.sbd_events.push_back(entry.clone());
+            }
+            inbox.data.push_back(entry);
         }
         if self.save_data {
-            let service = if kind == "IDA" {
+            let service = if self.stats.sbd_replayed > 0 && matches!(kind, "SBD" | "IDA") {
+                "SBD-REPLAY"
+            } else if kind == "IDA" || kind == "SBD" {
                 self.phone.class().0
             } else {
                 ""
@@ -194,9 +250,18 @@ impl Collector {
     /// Return at most one label per accepted burst. A completed message
     /// labels its final fragment instead of overlaying two annotations.
     pub fn push(&mut self, burst: &Burst, page: bool) -> Option<&'static str> {
+        self.protocol_info = None;
+        if page && burst.bits.len() == 888 && crate::demod::itl::has_header(burst.bits.as_bytes()) {
+            let info = crate::demod::itl::decode(burst.bits.as_bytes())?;
+            if !self.new_system_slot(burst) {
+                return None;
+            }
+            self.timing(burst, info);
+            return Some("ITL");
+        }
         let extra = if page {
             // Only ring::decode emits a validated 120-bit system header.
-            (burst.bits.len() == 120).then_some("IRA")
+            (burst.bits.len() == 120 && crate::demod::ring_header(burst)).then_some("IRA")
         } else if crate::demod::ring_header(burst) {
             Some("IRA")
         } else {
@@ -208,16 +273,17 @@ impl Collector {
             }
             let detail = match kind {
                 "IRA" => {
-                    self.stats.ira_frames += 1;
-                    "Оповещение сети · заголовок BCH"
+                    self.position(burst, crate::demod::ring::position(burst.bits.as_bytes())?);
+                    return Some(kind);
                 }
                 "ISY" => {
                     self.stats.isy_frames += 1;
                     "Синхронизация · LCW и 156 символов"
                 }
                 "IIP" => {
-                    self.stats.iip_frames += 1;
-                    "Пакетные данные · LCW и CRC-24"
+                    let (_, payload) = crate::packet::strict_lcw(burst)?;
+                    self.network(burst, &crate::packet::payload_octets(payload));
+                    return Some(kind);
                 }
                 _ => return None,
             };
@@ -244,6 +310,9 @@ impl Collector {
             } else {
                 None
             };
+            if let Some(event) = self.pager.last_gdb.take() {
+                return Some(self.global(burst, event));
+            }
             ("MSG", msg, mark)
         } else if burst.bits.len() == 382 {
             if let Some(b) = crate::broadcast::decode(burst) {
@@ -264,19 +333,14 @@ impl Collector {
                 );
                 return Some("IBC");
             }
-            let before = self.phone.sbd_bytes;
             let frames = self.phone.frames;
             let sms = self.phone.ingest(burst);
-            let n = self.phone.sbd_bytes - before;
-            let mark = if n > 0 {
-                self.data(
-                    burst,
-                    "SBD",
-                    format!("Сегмент, {n} Б"),
-                    format!(",,,,,{n},,,"),
-                );
-                Some("SBD")
-            } else if self.phone.frames > frames {
+            self.sbd_info = None;
+            self.sbd_pdu = None;
+            if let Some(packet) = self.phone.sbd_packet.take() {
+                return Some(self.sbd_packet(burst, &packet));
+            }
+            let mark = if self.phone.frames > frames {
                 if matches!(self.phone.class().0, "CP" | "CP-DATA" | "CP-CONT") {
                     self.stats.sms_signals += 1;
                 }
@@ -327,9 +391,9 @@ impl Collector {
     pub fn publish(&mut self, elapsed: f64) {
         self.stats.ida_candidates = self.phone.headers();
         self.stats.ida_frames = self.phone.frames;
-        self.stats.sbd_segments = self.phone.sbd_segments;
-        self.stats.sbd_bytes = self.phone.sbd_bytes;
-        self.stats.sbd_single = self.phone.sbd_single;
+        self.stats.sbd_ida_lost = self.phone.lost_sbd_fragments(elapsed);
+        self.receiver.expire(elapsed);
+        self.stats.sbd = self.receiver.stats;
         self.stats.sms_parts = self.phone.parts;
         self.stats.ims_frames = self.pager.frames;
         self.stats.ims_empty = self.pager.empty;
@@ -340,10 +404,12 @@ impl Collector {
         if elapsed >= self.next_update {
             self.next_update = elapsed + 10.;
             let tmp = self.dir.join("messages-status.tmp");
-            if let Ok(bytes) = serde_json::to_vec_pretty(&self.stats) {
-                if fs::write(&tmp, bytes).is_ok() {
-                    let _ = fs::rename(tmp, self.dir.join("messages-status.json"));
-                }
+            let result = serde_json::to_vec_pretty(&self.stats)
+                .map_err(io::Error::other)
+                .and_then(|bytes| fs::write(&tmp, bytes))
+                .and_then(|()| fs::rename(tmp, self.dir.join("messages-status.json")));
+            if let Err(e) = result {
+                self.shared.lock().unwrap().error = Some(format!("Запись счётчиков · {e}"));
             }
         }
     }
@@ -378,10 +444,58 @@ mod tests {
     }
 
     #[test]
+    fn ira_system_header_roundtrip() {
+        // Logical system fields from the published FORMAT.md example.
+        let bits="001100000011000011110011010001101100110100011100100100100110111111000010001110000110000010111100001001110000110010100100";
+        let b = Burst {
+            time: 0.2,
+            hz: 1_626_270_830,
+            confidence: 100,
+            bits: bits.into(),
+        };
+        let base = std::env::temp_dir().join(format!(
+            "ivd-ira-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&base).unwrap();
+        let mut inbox = Collector::new(&base, Default::default(), false);
+        assert_eq!(inbox.push(&b, true), Some("IRA"));
+        assert_eq!(inbox.push(&b, true), None);
+        let point = inbox.shared.lock().unwrap().map[0].1;
+        assert_eq!((point.satellite, point.beam), (16, 37));
+        assert!(point.orbit);
+        let mut writer = crate::trace::Trace::new(&base).unwrap();
+        writer
+            .record(
+                b.time,
+                b.hz,
+                "IRA",
+                serde_json::json!({"status":"verified","system_bits":bits}),
+            )
+            .unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let (count, ms) =
+            crate::trace::read_pcap(&base.join("bursts.pcap"), &stop, false, |_, r| {
+                assert!(matches!(r,crate::trace::Record::System(s) if s==bits));
+            })
+            .unwrap();
+        assert_eq!((count, ms), (1, 200));
+        fs::remove_dir_all(base).unwrap();
+    }
+    #[test]
     fn data_total_does_not_double_count_sbd_or_empty_ims() {
         let counts = Totals {
             ida_frames: 5,
-            sbd_segments: 2,
+            sbd: crate::sms::sbd::Stats {
+                sbd_segments: 2,
+                ..Default::default()
+            },
             ims_frames: 8,
             ims_empty: 7,
             ibc_frames: 3,

@@ -2,6 +2,10 @@
 //! The default record contains selected observation metadata. The separate
 //! SMS path accepts only verified, intact CP-DATA from the caller.
 use serde::Serialize;
+mod replay;
+#[cfg(test)]
+pub use replay::read_sbd;
+pub use replay::{read_pcap, Record};
 use serde_json::Value;
 use std::{
     fs::File,

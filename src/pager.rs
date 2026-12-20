@@ -305,6 +305,8 @@ pub struct Pager {
     /// Completed messages withheld by the display policy.
     pub opaque: u64,
     pending: VecDeque<Assembly>,
+    gdb: crate::gdb::Groups,
+    pub last_gdb: Option<crate::gdb::Event>,
 }
 pub struct Header {
     pub block: u32,
@@ -317,6 +319,7 @@ pub struct Header {
 impl Pager {
     pub fn ingest(&mut self, burst: &Burst) -> Option<String> {
         self.last_header = None;
+        self.last_gdb = None;
         let time = burst.time;
         if !time.is_finite() || time < 0. || !(1_625_900_000..=1_626_700_000).contains(&burst.hz) {
             return None;
@@ -353,8 +356,13 @@ impl Pager {
             });
             self.pending.back_mut()?
         };
+        let route = piece.key.route;
         let bytes = group.insert(piece)?;
         self.checksum_ok = self.checksum_ok.saturating_add(1);
+        self.last_gdb = self.gdb.accept(time, route, &bytes);
+        if self.last_gdb.is_some() {
+            return None;
+        }
         if !plain_text(&bytes) {
             self.opaque = self.opaque.saturating_add(1);
             return None;

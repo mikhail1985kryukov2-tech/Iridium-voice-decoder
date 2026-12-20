@@ -6,6 +6,8 @@ use crate::{
 };
 use eframe::egui::{self, *};
 mod overlay;
+mod panel;
+mod protocols;
 use std::{
     os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
@@ -88,7 +90,7 @@ fn pcap_ready(path: &Path) -> bool {
 
 fn open_wireshark(path: &Path) -> Result<(), String> {
     if !pcap_ready(path) {
-        return Err("Файл bursts.pcap недоступен или ещё не содержит пакетов.".into());
+        return Err("Файл PCAP недоступен или ещё не содержит пакетов.".into());
     }
     let exe = std::env::var_os("ProgramFiles")
         .map(PathBuf::from)
@@ -109,7 +111,7 @@ fn open_wireshark(path: &Path) -> Result<(), String> {
 
 fn packets_dialog() -> Option<PathBuf> {
     let mut path = vec![0u16; 32768];
-    let filter = wide("Пакеты Iridium (*.rdv)\0*.rdv\0");
+    let filter = wide("Iridium · голос RDV и данные PCAP (*.rdv, *.pcap)\0*.rdv;*.pcap\0");
     let mut f: OPENFILENAMEW = unsafe { std::mem::zeroed() };
     f.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
     f.lpstrFilter = filter.as_ptr();
@@ -140,12 +142,16 @@ fn icon() -> IconData {
         height: 64,
     }
 }
-pub fn open(cfg: Settings, preview: Option<PathBuf>) -> Result<(), String> {
+pub fn open(
+    cfg: Settings,
+    preview: Option<PathBuf>,
+    pcap: Option<(PathBuf, bool)>,
+) -> Result<(), String> {
     let opt = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_title("Iridium voice decoder")
-            .with_inner_size([816., 472.])
-            .with_min_inner_size([680., 360.])
+            .with_inner_size([688., 396.])
+            .with_min_inner_size([560., 324.])
             .with_icon(icon()),
         ..Default::default()
     };
@@ -186,16 +192,30 @@ pub fn open(cfg: Settings, preview: Option<PathBuf>) -> Result<(), String> {
             v.hyperlink_color = ACC;
             ctx.set_visuals(v);
             ctx.style_mut(|s| {
-                s.spacing.item_spacing = vec2(7., 5.);
-                s.spacing.interact_size.y = 26.;
+                s.animation_time = 0.06;
+                s.spacing.item_spacing = vec2(6., 3.);
+                s.spacing.interact_size.y = 22.;
                 s.spacing.combo_height = 230.;
-                s.spacing.button_padding = vec2(9., 5.);
+                s.spacing.button_padding = vec2(6., 3.);
                 s.text_styles
-                    .insert(TextStyle::Body, FontId::proportional(14.));
+                    .insert(TextStyle::Body, FontId::proportional(13.));
                 s.text_styles
-                    .insert(TextStyle::Button, FontId::proportional(14.));
+                    .insert(TextStyle::Button, FontId::proportional(13.));
             });
-            Ok(Box::new(Desk::new(cfg, preview)))
+            let mut desk = Desk::new(cfg, preview);
+            if let Some((file, map)) = pcap {
+                desk.started = true;
+                desk.cfg.output = desk
+                    .preview
+                    .as_ref()
+                    .and_then(|p| p.parent())
+                    .ok_or("Нет папки снимка")?
+                    .display()
+                    .to_string();
+                desk.begin(Source::Pcap(file, false));
+                desk.protocols.map = map;
+            }
+            Ok(Box::new(desk))
         }),
     )
     .map_err(|e| e.to_string())
@@ -263,7 +283,7 @@ fn key(ui: &mut Ui, r: Rect, title: &str, fill: Color32, fg: Color32, enabled: b
         r.center(),
         Align2::CENTER_CENTER,
         title,
-        FontId::proportional(14.),
+        FontId::proportional(13.),
         if enabled { fg } else { DIM },
     );
     if enabled {
@@ -272,6 +292,15 @@ fn key(ui: &mut Ui, r: Rect, title: &str, fill: Color32, fg: Color32, enabled: b
         false
     }
 }
+fn axis_step(view: f64, width: f32) -> f64 {
+    [
+        0.01, 0.02, 0.025, 0.05, 0.1, 0.125, 0.2, 0.25, 0.5, 1.0, 2.0, 2.5, 5.0,
+    ]
+    .into_iter()
+    .find(|step| step * width as f64 >= 76. * view)
+    .unwrap_or(5.)
+}
+
 struct Chart {
     labels: overlay::Labels,
     image: ColorImage,
@@ -371,52 +400,60 @@ impl Chart {
             }
         }
         for i in 0..=4 {
+            if mid - a.top() < 78. && i % 2 == 1 {
+                continue;
+            }
             let db = -20 * i;
             let yy = y(db as f32);
             p.hline(a.x_range(), yy, Stroke::new(1.0_f32, LINE));
             right(&p, pos2(a.left() - 7., yy), db, 11.5, DIM);
         }
-        let full_view = (view - 12.).abs() < 1e-6 && (self.center - 1621.).abs() < 1e-6;
-        let steps = if full_view {
-            12
-        } else if a.width() > 675. {
-            8
-        } else {
-            4
-        };
-        for i in 0..=steps {
-            let u = i as f32 / steps as f32;
-            let xx = a.left() + a.width() * u;
-            p.vline(
-                xx,
-                a.y_range(),
-                Stroke::new(
-                    1.0_f32,
-                    if i * 2 == steps {
-                        Color32::from_rgba_unmultiplied(130, 160, 197, 74)
-                    } else {
-                        Color32::from_rgba_unmultiplied(130, 160, 197, 35)
-                    },
-                ),
-            );
-            if full_view && i % 2 == 0 && i != steps / 2 {
+        // Keep the receiver's exact centre visible between grid lines.
+        let step = axis_step(view, a.width());
+        let lo = self.center - view * 0.5;
+        let hi = self.center + view * 0.5;
+        let axis_y = a.bottom() + 12.;
+        let c = a.center().x;
+        for tick in (lo / step).ceil() as i64..=(hi / step).floor() as i64 {
+            let f = tick as f64 * step;
+            let at = a.left() + ((f - lo) / view) as f32 * a.width();
+            if (at - c).abs() < 2. {
                 continue;
             }
-            let anchor = if i == 0 {
-                Align2::LEFT_CENTER
-            } else if i == steps {
-                Align2::RIGHT_CENTER
-            } else {
-                Align2::CENTER_CENTER
-            };
+            p.vline(
+                at,
+                a.y_range(),
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(130, 160, 197, 35)),
+            );
+            let x = at.clamp(a.left() + 25., a.right() - 25.);
+            if (x - c).abs() < 62. {
+                continue;
+            }
             p.text(
-                pos2(xx, a.bottom() + 12.),
-                anchor,
-                mhz(freq(u)),
-                FontId::proportional(12.),
-                if i * 2 == steps { ACC } else { DIM },
+                pos2(x, axis_y),
+                Align2::CENTER_CENTER,
+                mhz(f),
+                FontId::proportional(11.8),
+                DIM,
             );
         }
+        p.vline(
+            c,
+            a.y_range(),
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(130, 160, 197, 85)),
+        );
+        let center = if (self.center * 1000.).fract().abs() < 1e-6 {
+            mhz(self.center)
+        } else {
+            format!("{:.6}", self.center).replace('.', ",")
+        };
+        p.text(
+            pos2(c, axis_y),
+            Align2::CENTER_CENTER,
+            center,
+            FontId::proportional(12.5),
+            ACC,
+        );
         p.hline(a.x_range(), mid, Stroke::new(1.0_f32, LINE));
         if self.count > 0 {
             let mut curve = Vec::with_capacity(N);
@@ -452,7 +489,7 @@ impl Chart {
                 text(
                     &p,
                     b.center_bottom() + vec2(-80., -14.),
-                    format!("{} МГц    {:.1} dBFS", mhz(freq(u)), self.level[i]),
+                    format!("{:.6} МГц   {:.1} dBFS", freq(u), self.level[i]).replace('.', ","),
                     13.,
                     TEXT,
                 );
@@ -468,11 +505,13 @@ enum Pane {
     Messages,
     Data,
     Marks,
+    Protocols,
 }
 struct Desk {
     cfg: Settings,
     draft: Settings,
     settings: bool,
+    options_tab: u8,
     dev_msg: String,
     chart: Chart,
     job: Option<Session>,
@@ -480,6 +519,9 @@ struct Desk {
     last_dir: Option<PathBuf>,
     error: String,
     replay: bool,
+    sbd_source: Option<PathBuf>,
+    only_sbd: bool,
+    protocols: protocols::View,
     pane: Pane,
     inbox: crate::messages::Shared,
     close: bool,
@@ -496,6 +538,7 @@ impl Desk {
         Self {
             draft: cfg.clone(),
             settings: false,
+            options_tab: 0,
             dev_msg: String::new(),
             chart: Chart::new(&cfg),
             cfg,
@@ -504,6 +547,9 @@ impl Desk {
             last_dir: None,
             error: String::new(),
             replay: false,
+            sbd_source: None,
+            only_sbd: false,
+            protocols: Default::default(),
             pane: Pane::Spectrum,
             inbox: Default::default(),
             close: false,
@@ -516,11 +562,29 @@ impl Desk {
             packets: 0,
         }
     }
+    fn import_file(&mut self, f: PathBuf) {
+        if f.extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case("pcap"))
+        {
+            self.begin(Source::Pcap(f, false));
+        } else if f.extension().is_some_and(|s| s.eq_ignore_ascii_case("rdv")) {
+            self.begin(Source::Replay(f));
+        } else {
+            self.error = "Выберите .rdv или bursts.pcap".into();
+        }
+    }
+
     fn begin(&mut self, source: Source) {
         if self.job.is_some() {
             return;
         }
-        self.replay = matches!(source, Source::Replay(_));
+        self.protocols = Default::default();
+        self.sbd_source = if let Source::Pcap(file, _) = &source {
+            Some(file.clone())
+        } else {
+            None
+        };
+        self.replay = !matches!(source, Source::Radio(_));
         self.error.clear();
         self.output = None;
         self.last_dir = None;
@@ -536,7 +600,11 @@ impl Desk {
         let job = engine::start(cfg, source);
         self.inbox = job.meter.inbox.clone();
         if self.replay {
-            self.pane = Pane::Spectrum;
+            self.pane = if self.sbd_source.is_some() {
+                Pane::Protocols
+            } else {
+                Pane::Spectrum
+            };
         }
         self.job = Some(job);
     }
@@ -586,21 +654,32 @@ impl Desk {
         let mut visible = true;
         let mut apply = false;
         let mut import = false;
-        Window::new("Настройки приёма")
+        let mut cancel = false;
+        Window::new("Настройки")
             .open(&mut visible)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .resizable(false)
             .collapsible(false)
-            .default_width(506.)
+            .default_width(472.)
             .show(ctx, |ui| {
-                ui.set_width(506.);
+                ui.set_width(472.);
+                ui.horizontal(|ui|{
+                    for (id,title) in [(0,"Приёмник"),(1,"Запись"),(2,"Файлы и пути")] {
+                        ui.selectable_value(&mut self.options_tab,id,title);
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center),|ui|{ui.colored_label(DIM,concat!("v",env!("CARGO_PKG_VERSION")));});
+                });
+                ui.separator();
                 ScrollArea::vertical()
-                    .max_height((ctx.screen_rect().height() - 112.).clamp(72., 320.))
+                    .id_salt(("options",self.options_tab))
+                    .max_height((ctx.screen_rect().height() - 142.).clamp(96., 210.))
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         let s = &mut self.draft;
+                        ui.set_min_height(153.);
+                        if self.options_tab==0{
                         ui.horizontal(|ui| {
-                            ui.colored_label(DIM, "Приёмник");
+                            ui.colored_label(DIM, "SDR");
                             for (i, name) in LABELS.iter().enumerate() {
                                 let choice = ui.selectable_label(s.driver == i, *name);
                                 if choice.clicked() && s.driver != i {
@@ -637,7 +716,7 @@ impl Desk {
                                 2 => ("Чувствительность", 1.),
                                 _ => ("Усиление, дБ", 1.),
                             };
-                            ui.spacing_mut().slider_width = if s.driver == 0 { 109. } else { 248. };
+                            ui.spacing_mut().slider_width = if s.driver == 0 { 96. } else { 248. };
                             ui.colored_label(DIM, name);
                             ui.add(Slider::new(&mut s.lna, 0..=40).step_by(step));
                             if s.driver == 0 {
@@ -654,7 +733,7 @@ impl Desk {
                                     .color(if s.bias { RED } else { TEXT }),
                             );
                         }
-                        ui.separator();
+                        }else if self.options_tab==2 {
                         Grid::new("ivd_paths")
                             .num_columns(2)
                             .spacing([10., 5.])
@@ -665,21 +744,36 @@ impl Desk {
                                     ("Папка записей", &mut s.output, "Папка для WAV и .rdv"),
                                 ] {
                                     ui.colored_label(DIM, name).on_hover_text(tip);
-                                    ui.add(TextEdit::singleline(path).desired_width(355.));
+                                    ui.add(TextEdit::singleline(path).desired_width(315.));
                                     ui.end_row();
                                 }
                             });
-                        ui.checkbox(&mut s.packets, "Запись голосовых пакетов (.rdv)")
-                            .on_hover_text("56 байт на кадр. Поток I/Q на диск не записывается.");
-                        ui.horizontal_wrapped(|ui| {
+                        ui.add_space(9.);
+                        ui.horizontal_wrapped(|ui|{
                             ui.colored_label(DIM, "Разработчик");
                             ui.hyperlink_to("kryukov-1985@yandex.ru", "mailto:kryukov-1985@yandex.ru");
                             ui.hyperlink_to("@khv15", "https://t.me/khv15");
                         });
+                        }else{
+                        ui.checkbox(&mut s.packets, "Голосовые пакеты · RDV")
+                            .on_hover_text("56 байт на кадр. Поток I/Q на диск не записывается.");
+                        ui.checkbox(&mut s.messages,"Текст и данные · PCAP, CSV и журналы");
+                        ui.separator();
+                        ui.colored_label(DIM,"Сохранять содержимое разрешённых передач");
+                        ui.checkbox(&mut s.export_gdb, "Рассылки GDB · BIN")
+                            .on_hover_text("Только свои или разрешённые открытые данные. Записывает содержимое после проверки всех частей.");
+                        ui.checkbox(&mut s.export_network, "PPP и IPv4 · network.pcap")
+                            .on_hover_text("Только свои или разрешённые открытые данные. Записывает кадры LCP, IPCP и IPv4 с содержимым, до 64 МиБ.");
+                        ui.checkbox(&mut s.export_sbd, "SBD и ACARS · PCAP и BIN")
+                            .on_hover_text("Только для собственных или разрешённых открытых данных. Сохраняет байты сегментов в PCAP и полные сообщения в папку sbd. При повторе PCAP создаёт BIN в новой папке.");
+                        if !s.messages&&(s.export_sbd||s.export_gdb||s.export_network){
+                            ui.colored_label(DIM,"Для записи из эфира включите «Текст и данные».");
+                        }
+                        }
                     });
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if ui.button("Открыть .rdv").clicked() {
+                    if ui.button("Открыть RDV или PCAP").clicked() {
                         import = true;
                         apply = true;
                     }
@@ -688,347 +782,37 @@ impl Desk {
                         if ui.add(save).clicked() {
                             apply = true;
                         }
+                        cancel=ui.button("Отмена").clicked();
                     });
                 });
             });
+        if cancel || ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.settings = false;
+            return;
+        }
         if apply {
             if let Err(e) = self.draft.save() {
                 self.dev_msg = e;
                 return;
             }
+            if self.cfg.driver != self.draft.driver
+                || crate::presets::Tuning::from_settings(&self.cfg)
+                    != crate::presets::Tuning::from_settings(&self.draft)
+            {
+                let mut next = Chart::new(&self.draft);
+                next.labels.options_from(&self.chart.labels);
+                self.chart = next;
+            }
             self.cfg = self.draft.clone();
-            self.chart = Chart::new(&self.cfg);
             self.error.clear();
             visible = false;
             if import {
                 if let Some(f) = packets_dialog() {
-                    self.begin(Source::Replay(f));
+                    self.import_file(f);
                 }
             }
         }
         self.settings = visible;
-    }
-
-    fn tuning(&mut self, ui: &mut Ui, r: Rect, busy: bool) {
-        let p = ui.painter().clone();
-        let x = r.left();
-        let y = r.top();
-        let width = r.width() + 7.;
-        let s = &mut self.cfg;
-        let old = (s.freq, s.rate, s.bandwidth, s.messages);
-        let old_zoom = s.zoom;
-        let col = |from: f32, to: f32| {
-            Rect::from_min_size(
-                pos2(x + from * width, y + 19.),
-                vec2((to - from) * width - 7., 27.),
-            )
-        };
-        for (u, label) in [
-            (0., "Профиль"),
-            (0.265, "Частота, МГц"),
-            (0.47, "Скорость, Мвыб/с"),
-            (0.68, "Полоса, МГц"),
-            (0.875, "Масштаб"),
-        ] {
-            text(&p, pos2(x + u * width, y + 8.), label, 12.5, DIM);
-        }
-        let presets = [
-            ("Весь 1616–1626", 1621.0, 12_000_000, 10_000_000),
-            ("Приём 1624", 1624.0, 4_000_000, 3_500_000),
-            ("Нижняя часть", 1618.0, 8_000_000, 5_000_000),
-            ("Середина", 1621.0, 8_000_000, 5_000_000),
-            ("Верхняя часть", 1624.0, 8_000_000, 5_000_000),
-            ("Обзор 1621,8", 1621.8, 12_000_000, 10_000_000),
-            ("Узкий 1624,415", 1624.415, 2_048_000, 1_750_000),
-            ("Голос + данные", 1621.25, 12_000_000, 12_000_000),
-            ("Пейджинг", 1625.5, 4_000_000, 3_500_000),
-        ];
-        let s_driver = s.driver;
-        let default_rate = s.rates()[0];
-        let profile = |f: f64, rate: u32, w: u32| {
-            (
-                f,
-                if s_driver == 0 { rate } else { default_rate },
-                if s_driver == 0 { w } else { 0 },
-            )
-        };
-        let preset_name = presets
-            .iter()
-            .filter(|&&(_, _, r, _)| {
-                s_driver == 0
-                    || r == 8_000_000
-                    || r == 2_048_000
-                    || (r == 4_000_000 && s.freq == 1625.5)
-            })
-            .find(|&&(_, f, r, w)| {
-                let (f, rate, b) = profile(f, r, w);
-                (s.messages || (f != 1621.25 && f != 1625.5))
-                    && (s.freq - f).abs() < 0.0000005
-                    && s.rate == rate
-                    && (s.bandwidth == b || (b != 0 && s.width() == b))
-            })
-            .map_or("Вручную", |v| {
-                if s_driver != 0 && v.1 == 1624.415 {
-                    "1624,415"
-                } else {
-                    v.0
-                }
-            });
-        let freq_string = format!("{:.6}", s.freq).replace('.', ",");
-        let rate_string = mhz(s.rate as f64 / 1e6);
-        let width_string = format!(
-            "{}{}",
-            if s.bandwidth == 0 { "Авто · " } else { "" },
-            mhz(s.width() as f64 / 1e6)
-        );
-        if busy {
-            for (u, v) in [
-                (0., preset_name),
-                (0.265, &freq_string),
-                (0.47, &rate_string),
-                (0.68, &width_string),
-            ] {
-                text(
-                    &p,
-                    pos2(x + u * width, y + 32.),
-                    v,
-                    14.,
-                    if u == 0. { ACC } else { TEXT },
-                );
-            }
-        } else {
-            ui.scope_builder(UiBuilder::new().max_rect(col(0., 0.265)), |ui| {
-                ComboBox::from_id_salt("preset")
-                    .width(ui.available_width())
-                    .selected_text(preset_name)
-                    .show_ui(ui, |ui| {
-                        for (i, (label, f, r, w)) in presets.into_iter().enumerate() {
-                            if s.driver != 0 && ![2, 3, 4, 6, 8].contains(&i) {
-                                continue;
-                            }
-                            let (f, rate, b) = profile(f, r, w);
-                            let name = if s.driver != 0 && i == 6 {
-                                "1624,415"
-                            } else {
-                                label
-                            };
-                            let label = format!(
-                                "{name}  ·  {} МГц  /  {} Мвыб/с  /  {} МГц",
-                                mhz(f),
-                                mhz(rate as f64 / 1e6),
-                                mhz(if b == 0 { rate } else { b } as f64 / 1e6)
-                            );
-                            if ui.selectable_label(preset_name == name, label).clicked() {
-                                s.freq = f;
-                                s.rate = rate;
-                                s.bandwidth = b;
-                                if i >= 7 {
-                                    s.messages = true;
-                                }
-                                if i == 0 || i >= 7 {
-                                    s.zoom = 1;
-                                }
-                            }
-                        }
-                    });
-            });
-            ui.scope_builder(UiBuilder::new().max_rect(col(0.265, 0.47)), |ui| {
-                ui.add_sized(
-                    [ui.available_width(), 26.],
-                    DragValue::new(&mut s.freq)
-                        .range(1616.0..=1626.5)
-                        .speed(0.001)
-                        .fixed_decimals(6)
-                        .custom_parser(|v| {
-                            v.trim()
-                                .replace(',', ".")
-                                .parse::<f64>()
-                                .ok()
-                                .filter(|v| v.is_finite())
-                        })
-                        .custom_formatter(|v, _| format!("{v:.6}").replace('.', ",")),
-                )
-                .on_hover_text("1616–1626,5 МГц");
-            });
-            ui.scope_builder(UiBuilder::new().max_rect(col(0.47, 0.68)), |ui| {
-                ComboBox::from_id_salt("rate")
-                    .width(ui.available_width())
-                    .selected_text(rate_string)
-                    .show_ui(ui, |ui| {
-                        for &v in s.rates() {
-                            if ui
-                                .selectable_value(&mut s.rate, v, mhz(v as f64 / 1e6))
-                                .changed()
-                            {
-                                s.normalize_width();
-                            }
-                        }
-                    });
-            });
-            ui.scope_builder(UiBuilder::new().max_rect(col(0.68, 0.875)), |ui| {
-                ComboBox::from_id_salt("width")
-                    .width(ui.available_width())
-                    .selected_text(width_string)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut s.bandwidth, 0, "Авто");
-                        for w in s.widths() {
-                            ui.selectable_value(&mut s.bandwidth, w, mhz(w as f64 / 1e6));
-                        }
-                    })
-                    .response
-                    .on_hover_text(if s.driver == 0 {
-                        "Фильтр HackRF и полоса поиска пакетов"
-                    } else {
-                        "Цифровая полоса поиска пакетов"
-                    });
-            });
-        }
-        ui.scope_builder(UiBuilder::new().max_rect(col(0.875, 1.)), |ui| {
-            ComboBox::from_id_salt("zoom")
-                .width(ui.available_width())
-                .selected_text(format!("×{}", s.zoom))
-                .show_ui(ui, |ui| {
-                    for z in [1, 2, 4, 8] {
-                        ui.selectable_value(&mut s.zoom, z, format!("×{z}"));
-                    }
-                });
-        });
-        let changed = old != (s.freq, s.rate, s.bandwidth, s.messages);
-        if changed {
-            let mut next = Chart::new(s);
-            next.labels.options_from(&self.chart.labels);
-            self.chart = next;
-        }
-        if changed || old_zoom != s.zoom {
-            self.chart.zoom = s.zoom as usize;
-            if self.preview.is_none() {
-                if let Err(e) = s.save() {
-                    self.error = e;
-                }
-            }
-        }
-    }
-
-    fn controls(&mut self, ui: &mut Ui, r: Rect) {
-        let p = ui.painter().clone();
-        let x = r.left();
-        let y = r.center().y;
-        let running = self.job.is_some();
-        let ending = self.job.as_ref().is_some_and(|j| {
-            j.meter.finishing.load(Ordering::Acquire) || j.meter.stop.load(Ordering::Acquire)
-        });
-        let capture = running && !self.replay;
-        let button = |left, w| Rect::from_min_size(pos2(left, y - 14.), vec2(w, 28.));
-        let title = if ending {
-            "Сохранение"
-        } else if capture {
-            "Остановить"
-        } else if running {
-            "Декодирование"
-        } else {
-            "Начать приём"
-        };
-        if key(
-            ui,
-            button(x, 115.),
-            title,
-            if running { RED } else { ACC },
-            BASE,
-            !ending && (!running || capture),
-        ) {
-            if let Some(j) = &self.job {
-                j.meter.stop.store(true, Ordering::Release);
-            } else {
-                self.begin(Source::Radio(self.cfg.minutes * 60));
-            }
-        }
-        let minutes = format!("{} мин", self.cfg.minutes);
-        if running {
-            let duration = if self.replay {
-                "RDV"
-            } else if self.preview.is_some() {
-                "12 с"
-            } else {
-                &minutes
-            };
-            text(&p, pos2(x + 132., y), duration, 14., DIM);
-        } else {
-            ui.scope_builder(UiBuilder::new().max_rect(button(x + 122., 89.)), |ui| {
-                ComboBox::from_id_salt("duration")
-                    .width(89.)
-                    .selected_text(minutes)
-                    .show_ui(ui, |ui| {
-                        for d in [1, 5, 10, 15, 20, 30, 60, 90, 120, 180, 240] {
-                            if ui
-                                .selectable_value(&mut self.cfg.minutes, d, format!("{d} мин"))
-                                .changed()
-                            {
-                                if let Err(e) = self.cfg.save() {
-                                    self.error = e;
-                                }
-                            }
-                        }
-                    });
-            });
-        }
-        p.text(
-            pos2(x + 222., y),
-            Align2::LEFT_CENTER,
-            time(self.ms),
-            FontId::monospace(17.),
-            if capture { ACC } else { TEXT },
-        );
-        p.vline(x + 317., y - 10.0..=y + 10.0, Stroke::new(1.0_f32, LINE));
-        text(&p, pos2(x + 330., y), LABELS[self.cfg.driver], 14., TEXT);
-        if self.cfg.bias {
-            text(&p, pos2(x + 419., y), "Bias-T", 12.5, ACC);
-        }
-        let right_edge = r.right() - 108.;
-        let (state, color) = if !self.error.is_empty() {
-            ("Ошибка", RED)
-        } else if ending {
-            ("WAV", ACC)
-        } else if self.replay && running {
-            ("RDV", ACC)
-        } else if capture && self.ms == 0 {
-            ("Запуск", DIM)
-        } else if capture {
-            ("Приём", ACC)
-        } else if self.playing.is_some() {
-            ("Звук", ACC)
-        } else if self.output.is_some() {
-            ("Готово", ACC)
-        } else {
-            ("Готов", DIM)
-        };
-        right(&p, pos2(right_edge, y), state, 13., color);
-        let size = p
-            .layout_no_wrap(state.into(), FontId::proportional(13.), color)
-            .size()
-            .x;
-        p.circle_filled(pos2(right_edge - size - 8., y), 3., color);
-        if key(
-            ui,
-            button(r.right() - 96., 96.),
-            "Настройки",
-            LINE,
-            TEXT,
-            !running,
-        ) {
-            self.draft = self.cfg.clone();
-            self.dev_msg.clear();
-            self.settings = true;
-        }
-        let elapsed = if self.preview.is_some() {
-            12_000.
-        } else {
-            self.cfg.minutes as f32 * 60_000.
-        };
-        p.hline(r.x_range(), r.bottom(), Stroke::new(1.0_f32, LINE));
-        if capture {
-            let end = x + (self.ms as f32 / elapsed).min(1.) * r.width();
-            p.hline(x..=end, r.bottom(), Stroke::new(2.0_f32, ACC));
-        }
     }
 
     fn folder(&self) -> Option<&Path> {
@@ -1043,6 +827,9 @@ impl Desk {
     }
 
     fn session_pcap(&self) -> Option<PathBuf> {
+        if let Some(path) = &self.sbd_source {
+            return Some(path.clone());
+        }
         // Never pick up an unrelated capture from the default output folder.
         if self.replay || (self.job.is_none() && self.output.is_none() && self.last_dir.is_none()) {
             return None;
@@ -1056,15 +843,20 @@ impl Desk {
         let x = r.left();
         let mut edge = r.right();
         let mut button = |width: f32| {
-            let a = Rect::from_min_size(pos2(edge - width, y - 13.), vec2(width, 26.));
+            let a = Rect::from_min_size(pos2(edge - width, y - 11.5), vec2(width, 23.));
             edge -= width + 6.;
             a
         };
-        let folder_button = button(119.);
+        let small = r.width() < 625.;
+        let folder_button = button(if small { 65. } else { 106. });
         let open_folder = key(
             ui,
             folder_button,
-            "Открыть папку",
+            if small {
+                "Папка"
+            } else {
+                "Открыть папку"
+            },
             LINE,
             TEXT,
             self.folder().is_some(),
@@ -1075,9 +867,13 @@ impl Desk {
         }
         let mut import = false;
         if self.job.is_none() {
-            import = key(ui, button(55.), "RDV…", LINE, TEXT, true);
+            import = key(ui, button(56.), "Файл…", LINE, TEXT, true);
         }
-        let mut note = String::new();
+        let mut note = if self.output.is_none() && self.job.is_none() {
+            panel::band(crate::presets::Tuning::from_settings(&self.cfg), &self.cfg)
+        } else {
+            String::new()
+        };
         let mut audio = None;
         let mut stop = false;
         if let Some(result) = &self.output {
@@ -1092,16 +888,18 @@ impl Desk {
                     } else {
                         ("Слушать", ACC, BASE)
                     };
-                    if key(ui, button(83.), title, bg, fg, true) {
+                    if key(ui, button(72.), title, bg, fg, true) {
                         audio = Some((path, result.wav_seconds));
                     }
                     if let Some(e) = short {
-                        if key(ui, button(94.), "Фрагмент", ACC, BASE, true) {
+                        if key(ui, button(80.), "Фрагмент", ACC, BASE, true) {
                             audio = Some((result.dir.join("Excerpt.wav"), e.seconds));
                         }
                         note = format!("{} МГц", mhz(e.freq as f64 / 1e6));
                     }
                 }
+            } else if matches!(result.source.as_str(), "sbd-pcap" | "pcap") {
+                note = "Повтор PCAP".into();
             } else if let Some(t) = result.messages.filter(|t| t.data() > 0) {
                 note = if t.complete() > 0 {
                     format!("Сообщений  {}", t.complete())
@@ -1117,6 +915,8 @@ impl Desk {
         if let Some(j) = &self.job {
             note = if j.meter.packets_only.load(Ordering::Acquire) {
                 format!("{} · нет кодека", rdv_size(self.packets))
+            } else if self.sbd_source.is_some() {
+                "Повтор PCAP".into()
             } else if self.replay {
                 "RDV → WAV".into()
             } else if self.cfg.messages && self.pane != Pane::Spectrum {
@@ -1142,7 +942,7 @@ impl Desk {
         }
         if import {
             if let Some(f) = packets_dialog() {
-                self.begin(Source::Replay(f));
+                self.import_file(f);
                 return;
             }
         }
@@ -1159,7 +959,14 @@ impl Desk {
         }
         let mut cursor = x;
         let out = self.output.as_ref();
-        let radio = if self.replay {
+        let radio = if self.sbd_source.is_some() {
+            (
+                "PCAP",
+                self.bursts,
+                TEXT,
+                "Повторно разобранные записи PCAP",
+            )
+        } else if self.replay {
             (
                 "RDV",
                 out.and_then(|o| o.rdv_records).unwrap_or(self.packets),
@@ -1169,13 +976,22 @@ impl Desk {
         } else {
             ("Посылки", self.bursts, TEXT, "Радиопосылки без повторов")
         };
-        let voc = (
-            "Голос",
-            self.packets,
-            ACC,
-            "Проверенные голосовые кадры без повторов",
-        );
-        let wav = out.map(|o| {
+        let voc = if self.sbd_source.is_some() {
+            (
+                "SBD",
+                self.inbox.lock().unwrap().stats.sbd.sbd_complete,
+                ACC,
+                "Полные сообщения SBD",
+            )
+        } else {
+            (
+                "Голос",
+                self.packets,
+                ACC,
+                "Проверенные голосовые кадры без повторов",
+            )
+        };
+        let wav = out.filter(|_| self.sbd_source.is_none()).map(|o| {
             (
                 "В WAV",
                 o.wav_frames,
@@ -1184,6 +1000,17 @@ impl Desk {
             )
         });
         for (name, value, color, tip) in [Some(radio), Some(voc), wav].into_iter().flatten() {
+            let needed = p
+                .layout_no_wrap(name.into(), FontId::proportional(13.), DIM)
+                .size()
+                .x
+                + 6.
+                + p.layout_no_wrap(value.to_string(), FontId::monospace(14.), TEXT)
+                    .size()
+                    .x;
+            if cursor + needed > edge {
+                break;
+            }
             let label = p.text(
                 pos2(cursor, y),
                 Align2::LEFT_CENTER,
@@ -1219,88 +1046,33 @@ impl Desk {
         }
     }
 
-    fn tabs(&mut self, ui: &mut Ui, r: Rect) {
-        let t = self.inbox.lock().unwrap().stats;
-        let y = r.center().y;
-        for (pane, x, w, label) in [
-            (Pane::Spectrum, 0., 82., "Спектр".to_string()),
-            (
-                Pane::Messages,
-                88.,
-                142.,
-                format!("Сообщения  {}", t.complete()),
-            ),
-            (Pane::Data, 236., 132., format!("Данные  {}", t.data())),
-            (
-                Pane::Marks,
-                374.,
-                116.,
-                format!("Метки  {}", self.chart.labels.len()),
-            ),
-        ] {
-            let selected = self.pane == pane;
-            let rect = Rect::from_min_size(pos2(r.left() + x, y - 13.), vec2(w, 26.));
-            if key(
-                ui,
-                rect,
-                &label,
-                if selected { LINE } else { BASE },
-                if selected { ACC } else { DIM },
-                true,
-            ) {
-                self.pane = pane;
-            }
-        }
-        let busy = self.job.is_some();
-        let cb = Rect::from_min_size(pos2(r.right() - 137., y - 13.), vec2(137., 26.));
-        ui.scope_builder(UiBuilder::new().max_rect(cb), |ui| {
-            let enabled =
-                ui.add_enabled(!busy, Checkbox::new(&mut self.cfg.messages, "Текст и данные"));
-            if enabled.changed() {
-                if let Err(e) = self.cfg.save() {
-                    self.error = e;
-                }
-            }
-            enabled.on_hover_text("SMS и пейджинг сохраняются в TXT и CSV. В bursts.pcap попадают части SMS с исходными адресами. Для SBD учитываются сегменты и байты.");
-        });
-        if self.cfg.messages || t.complete() > 0 || t.data() > 0 {
-            let stats = format!(
-                "SMS  {}     MSG  {}     SBD  {}",
-                t.sms, t.pages, t.sbd_segments
-            );
-            let free = cb.left() - r.left() - 509.;
-            if ui
-                .painter()
-                .layout_no_wrap(stats.clone(), FontId::proportional(13.), DIM)
-                .size()
-                .x
-                <= free
-            {
-                text(ui.painter(), pos2(r.left() + 501., y), stats, 13., DIM);
-            }
-        }
-    }
-
-    fn inbox_view(&self, ui: &mut Ui, r: Rect) {
+    fn inbox_view(&mut self, ui: &mut Ui, r: Rect) {
         let pcap = self.session_pcap().filter(|path| pcap_ready(path));
         let mut open = false;
         let inbox = self.inbox.lock().unwrap();
         let t = inbox.stats;
-        let connected = self.cfg.messages && !self.replay;
+        let connected = (self.cfg.messages && !self.replay) || self.sbd_source.is_some();
         let data = self.pane == Pane::Data;
-        let entries = if data { &inbox.data } else { &inbox.entries };
         ui.painter().rect_filled(r, 5., PANEL);
         ui.scope_builder(UiBuilder::new().max_rect(r.shrink(8.)), |ui| {
             ui.set_clip_rect(r.shrink(4.));
             ui.horizontal_wrapped(|ui| {
-                if data {
-                    for (name, value) in [
+                if self.sbd_source.is_some() && !data{
+                    ui.colored_label(ACC,format!("Пакетов SBD  {}    Составных сообщений  {}",t.sbd_replayed,t.sbd.sbd_multi));
+                    ui.colored_label(DIM,if inbox.export_sbd {"Экспорт BIN"} else {"Без экспорта BIN"});
+                }else if data {
+                    ui.checkbox(&mut self.only_sbd,"Только SBD");
+                    if self.only_sbd{
+                        let s=t.sbd;
+                        ui.colored_label(DIM,format!("Заголовки {} · доступ {} · без начала {} · конфликты {} · ошибки {}",
+                            s.sbd_headers,s.sbd_access,s.sbd_orphans,s.sbd_conflicts,s.sbd_invalid));
+                    }else{for (name, value) in [
                         ("IBC", t.ibc_frames), ("IRA", t.ira_frames), ("ISY", t.isy_frames),
                         ("IIP", t.iip_frames), ("IDA", t.ida_frames), ("IMS", t.ims_frames),
-                        ("Пустых IMS", t.ims_empty),
+                        ("ITL", t.itl_frames),
                     ] {
                         ui.colored_label(DIM, format!("{name}  {value}"));
-                    }
+                    }}
                 } else {
                     ui.colored_label(DIM, format!(
                         "SMS  {}    Части SMS  {}       MSG  {}    Части MSG  {}       Без текста  {}",
@@ -1316,26 +1088,42 @@ impl Desk {
                 } else {
                     button.on_disabled_hover_text("Кнопка станет доступна после записи первого пакета в bursts.pcap.");
                 }
-                ui.colored_label(DIM, "Фильтр SMS");
-                ui.monospace("gsm_sms");
-                if data {
+                if self.sbd_source.is_none() && !data {
+                    ui.colored_label(DIM, "Фильтр SMS");
+                    ui.monospace("gsm_sms");
+                }
+                if data && self.sbd_source.is_none() && !self.only_sbd {
                     ui.separator();
                     ui.colored_label(DIM, format!("Сигн. SMS  {}", t.sms_signals))
                         .on_hover_text("Кадры сигнализации SMS, включая продолжения CP-DATA");
-                    ui.colored_label(DIM, format!("SBD  {} сегм. / {} Б", t.sbd_segments, t.sbd_bytes));
+                }
+                let s=t.sbd;
+                let tip=format!("Частей {} · односегментных {} · составных {}\nВ сборке {} · неполных {} · повторов {}\nЗаголовков {} · доступ {} · без начала {}\nКонфликтов {} · ошибок {} · потерь IDA {}\nПустых IMS {}",s.sbd_segments,s.sbd_single,s.sbd_multi,s.sbd_pending,s.sbd_incomplete,s.sbd_duplicates,s.sbd_headers,s.sbd_access,s.sbd_orphans,s.sbd_conflicts,s.sbd_invalid,t.sbd_ida_lost,t.ims_empty);
+                ui.colored_label(ACC,format!("SBD {} · {} Б",s.sbd_complete,s.sbd_delivered_bytes)).on_hover_text(tip);
+                if data && (s.sbd_pending+s.sbd_incomplete+s.sbd_duplicates>0){
+                    ui.colored_label(DIM,format!("В сборке {} · неполных {} · повторов {}",s.sbd_pending,s.sbd_incomplete,s.sbd_duplicates));
+                }else if data && t.ims_empty>0{
+                    ui.colored_label(DIM,format!("Пустых IMS {}",t.ims_empty));
+                }else if !data && s.sbd_complete>0 && self.sbd_source.is_none(){
+                    ui.colored_label(DIM,if inbox.export_sbd {"Экспорт BIN"}else{"Без экспорта BIN"});
                 }
             });
             ui.separator();
             if let Some(e) = &inbox.error {
                 ui.colored_label(RED, e);
             }
+            let entries=if !data{&inbox.entries}else if self.only_sbd{&inbox.sbd_events}else{&inbox.data};
             if entries.is_empty() {
                 ui.colored_label(
                     DIM,
-                    if self.replay {
+                    if self.sbd_source.is_some() {
+                        "Нет записей для этой вкладки"
+                    }else if self.replay {
                         "В RDV только голос"
                     } else if !connected {
                         "Приём текста и данных выключен"
+                    } else if data && self.only_sbd {
+                        "Нет событий SBD"
                     } else if data {
                         "Нет подтверждённых кадров данных"
                     } else {
@@ -1344,7 +1132,7 @@ impl Desk {
                 );
             }
             ScrollArea::vertical()
-                .id_salt(("local_messages",data))
+                .id_salt(("local_messages",data,self.only_sbd))
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     for item in entries.iter().rev() {
@@ -1368,18 +1156,41 @@ impl Desk {
     }
 
     fn page(&mut self, ui: &mut Ui) {
-        let area = ui.max_rect().shrink2(vec2(10., 0.));
+        let area = ui.max_rect().shrink2(vec2(8., 0.));
         let row = |start: f32, height: f32| {
             Rect::from_min_size(
                 pos2(area.left(), area.top() + start),
                 vec2(area.width(), height),
             )
         };
-        self.controls(ui, row(0., 44.));
-        self.tuning(ui, row(48., 46.), self.job.is_some());
-        self.tabs(ui, row(99., 31.));
-        let plot = Rect::from_min_max(area.min + vec2(0., 133.), area.max - vec2(0., 41.));
-        if self.pane == Pane::Marks {
+        self.controls(ui, row(0., 35.));
+        let locked = self.job.is_some();
+        let tune = if self.pane == Pane::Spectrum || self.pane == Pane::Marks {
+            if locked {
+                26.
+            } else {
+                40.
+            }
+        } else {
+            0.
+        };
+        if tune > 0. {
+            self.tuning(ui, row(37., tune), locked);
+        }
+        self.tabs(ui, row(37. + tune, 27.));
+        let plot = Rect::from_min_max(area.min + vec2(0., 65. + tune), area.max - vec2(0., 33.));
+        if self.pane == Pane::Protocols {
+            let network = (self.job.is_some() || self.output.is_some())
+                .then(|| self.folder().map(|dir| dir.join("network.pcap")))
+                .flatten();
+            self.protocols.show(
+                ui,
+                plot.shrink2(vec2(0., 3.)),
+                &self.inbox,
+                self.ms,
+                network.as_deref(),
+            );
+        } else if self.pane == Pane::Marks {
             if self.chart.labels.list(ui, plot.shrink2(vec2(0., 3.))) {
                 self.pane = Pane::Spectrum;
                 self.chart.zoom = 1;
@@ -1392,10 +1203,10 @@ impl Desk {
         }
         ui.painter().hline(
             area.x_range(),
-            area.bottom() - 41.,
+            area.bottom() - 33.,
             Stroke::new(1.0_f32, LINE),
         );
-        self.footer(ui, row(area.height() - 41., 41.));
+        self.footer(ui, row(area.height() - 33., 33.));
     }
 
     fn preview(&mut self, ctx: &Context) {
@@ -1408,7 +1219,7 @@ impl Desk {
             self.begin(Source::Radio(12));
             return;
         }
-        if !self.shot && (self.ms >= 11200 || self.job.is_none()) {
+        if !self.shot && ((!self.replay && self.ms >= 11200) || self.job.is_none()) {
             self.shot = true;
             ctx.send_viewport_cmd(ViewportCommand::Screenshot(Default::default()));
         }
@@ -1452,11 +1263,7 @@ impl eframe::App for Desk {
         if !self.settings && self.job.is_none() {
             if let Some(f) = ctx.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone()))
             {
-                if f.extension().is_some_and(|s| s.eq_ignore_ascii_case("rdv")) {
-                    self.begin(Source::Replay(f));
-                } else {
-                    self.error = "Нужен файл .rdv".into();
-                }
+                self.import_file(f);
             }
         }
         CentralPanel::default()
@@ -1483,6 +1290,17 @@ impl eframe::App for Desk {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scale_preserves_label_spacing() {
+        for width in [506., 636., 780., 1200.] {
+            for view in [0.128, 0.25, 1.75, 2.048, 4., 8., 12., 16., 20.] {
+                let step = axis_step(view, width);
+                assert!(step * width as f64 / view >= 76.);
+            }
+        }
+        assert_eq!(axis_step(8., 636.), 1.);
+        assert_eq!(axis_step(12., 636.), 2.);
+    }
     #[test]
     fn rdv_size_matches_disk_layout() {
         assert_eq!(crate::packet::stored_bytes(39), 2192);

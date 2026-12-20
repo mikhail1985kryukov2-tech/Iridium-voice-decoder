@@ -90,11 +90,21 @@ impl Log {
         if let Some(ft) = lcw {
             details["lcw_type"] = json!(ft);
         }
+        if let Some(info) = inbox.protocol_info.take() {
+            details["protocol"] = info;
+        }
+        if class == "IRA" {
+            details["system_bits"] = json!(&b.bits[..120]);
+        }
+        if class == "ITL" {
+            details["system_bits"] = json!(b.bits);
+        }
         let mut delivery = None;
         if verified.is_some() && !page && !matches!(class, "IBC" | "IRA" | "Голос" | "IIP" | "ISY")
         {
             if let Some((seq, more, len)) = inbox.fragment() {
                 details["ida"] = json!({"service":inbox.service(),"seq":seq,"more":more,"bytes":len,"crc_ok":true});
+                inbox.add_sbd_details(&mut details);
                 delivery = inbox.take_delivery();
                 if delivery.is_some() {
                     details["delivery"] = json!("SMS-DELIVER");

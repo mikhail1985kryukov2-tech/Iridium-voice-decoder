@@ -46,6 +46,7 @@ impl Meter {
 pub enum Source {
     Radio(u32),
     Replay(PathBuf),
+    Pcap(PathBuf, bool),
 }
 pub struct Session {
     pub meter: Arc<Meter>,
@@ -130,7 +131,9 @@ fn run(
 ) -> Result<Output, String> {
     let hw = cfg.hardware();
     let codec = Path::new(cfg.codec.trim());
-    let codec_check = if codec.is_absolute() {
+    let codec_check = if matches!(source, Source::Pcap(..)) {
+        Ok(())
+    } else if codec.is_absolute() {
         voice::check_codec(codec)
     } else {
         Err("Укажите полный путь к кодеку OnAir.".into())
@@ -147,6 +150,58 @@ fn run(
     // Give the UI the exact directory allocated for this job, including any
     // suffix added for two sessions started during the same second.
     let (dir, frames, mut warning, kind, rdv_records) = match source {
+        Source::Pcap(file, only_sbd) => {
+            // Validate the entire bounded PCAP before creating output. A
+            // truncated capture must not leave a partially decoded session.
+            let mut packets = Vec::new();
+            let (records, ms) =
+                crate::trace::read_pcap(&file, &m.stop, only_sbd, |burst, packet| {
+                    packets.push((burst.time, burst.hz, packet));
+                })
+                .map_err(io)?;
+            let dir = m.open_directory(root)?;
+            let mut inbox = Collector::new(&dir, m.inbox.clone(), cfg.export_sbd);
+            inbox.export_network = cfg.export_network;
+            for (time, hz, packet) in packets {
+                if m.stop.load(Ordering::Acquire) {
+                    break;
+                }
+                let mut b = demod::Burst {
+                    time,
+                    hz,
+                    confidence: 0,
+                    bits: String::new(),
+                };
+                use crate::trace::Record;
+                match packet {
+                    Record::Sbd(pdu) => inbox.replay_packet(&b, &pdu),
+                    Record::Network(frame, stamp) => {
+                        inbox.epoch_us = stamp.saturating_sub((time * 1e6).round() as u64);
+                        inbox.network(&b, &frame);
+                    }
+                    Record::System(raw) => {
+                        b.bits = raw;
+                        inbox.push(&b, true);
+                    }
+                }
+                m.ms.store((time * 1000.) as u64, Ordering::Release);
+                m.bursts.fetch_add(1, Ordering::Release);
+            }
+            let warning = if m.bursts.load(Ordering::Acquire) < records {
+                Some("Повтор PCAP остановлен. Сохранены обработанные пакеты.".to_string())
+            } else {
+                m.ms.store(ms, Ordering::Release);
+                None
+            };
+            inbox.publish(f64::INFINITY);
+            (
+                dir,
+                Vec::new(),
+                warning,
+                String::from(if only_sbd { "sbd-pcap" } else { "pcap" }),
+                None,
+            )
+        }
         Source::Replay(file) => {
             let v = packet::read_frames(&file)?;
             let records = v.len() as u64;
@@ -162,15 +217,7 @@ fn run(
         }
         Source::Radio(seconds) => {
             let dir = m.open_directory(root)?;
-            let (frames, warning) = capture(
-                &hw,
-                &dir,
-                seconds,
-                cfg.packets,
-                cfg.messages,
-                m.clone(),
-                spec,
-            )?;
+            let (frames, warning) = capture(&hw, &dir, seconds, &cfg, m.clone(), spec)?;
             let records = if cfg.packets {
                 let bytes = fs::metadata(dir.join("packets.rdv")).map_err(io)?.len();
                 let n = packet::record_count(bytes)?;
@@ -196,7 +243,8 @@ fn run(
             .map_err(|e| format!("{e} · {}", dir.display()))?
     };
     let (wav_seconds, excerpt) = combine(&dir, &clips)?;
-    let messages = if cfg.messages && kind != "rdv" {
+    let radio = !matches!(kind.as_str(), "rdv" | "sbd-pcap" | "pcap");
+    let messages = if (cfg.messages && radio) || matches!(kind.as_str(), "sbd-pcap" | "pcap") {
         let inbox = m.inbox.lock().unwrap();
         if let Some(err) = &inbox.error {
             warning = Some(warning.map_or_else(|| err.clone(), |w| format!("{w} {err}")));
@@ -217,10 +265,10 @@ fn run(
         wav_seconds,
         excerpt,
         warning,
-        center_hz: if kind == "rdv" { 0 } else { hw.freq },
-        bandwidth_hz: if kind == "rdv" { 0 } else { hw.bandwidth },
-        rate: if kind == "rdv" { 0 } else { hw.rate },
-        capture_band_hz: (kind != "rdv").then(|| capture_band(hw.freq, hw.bandwidth)),
+        center_hz: if radio { hw.freq } else { 0 },
+        bandwidth_hz: if radio { hw.bandwidth } else { 0 },
+        rate: if radio { hw.rate } else { 0 },
+        capture_band_hz: radio.then(|| capture_band(hw.freq, hw.bandwidth)),
         packets_by_mhz,
         source: kind,
     };
@@ -255,12 +303,12 @@ fn capture(
     hw: &sdr::Config,
     dir: &Path,
     seconds: u32,
-    keep: bool,
-    text_enabled: bool,
+    cfg: &Settings,
     m: Arc<Meter>,
     spec: SyncSender<Row>,
 ) -> Result<(Vec<Frame>, Option<String>), String> {
-    let mut file = if keep {
+    let text_enabled = cfg.messages;
+    let mut file = if cfg.packets {
         let mut f = File::create(dir.join("packets.rdv")).map_err(io)?;
         f.write_all(packet::MAGIC).map_err(io)?;
         Some(f)
@@ -273,7 +321,11 @@ fn capture(
     let freq = hw.freq;
     let [low, high] = capture_band(freq, hw.bandwidth);
     let count = m.clone();
-    let mut messages = text_enabled.then(|| Collector::new(dir, m.inbox.clone()));
+    let mut messages = text_enabled.then(|| Collector::new(dir, m.inbox.clone(), cfg.export_sbd));
+    if let Some(inbox) = messages.as_mut() {
+        inbox.export_network = cfg.export_network;
+        inbox.export_gdb = cfg.export_gdb;
+    }
     let mut log = text_enabled.then(|| crate::monitor::Log::new(dir, m.inbox.clone()));
     let simplex = text_enabled && high >= 1_626_000_000 && low <= 1_626_500_000;
     let decode = thread::spawn(move || -> Result<Vec<Frame>, String> {

@@ -4,7 +4,7 @@ authors = ["mikhail1985kryukov2-tech <kryukov-1985@yandex.ru>"]
 description = "Iridium voice decoder for Windows with live SDR spectrum, WAV, SMS and PCAP export"
 license = "MIT"
 repository = "https://github.com/mikhail1985kryukov2-tech/Iridium-voice-decoder"
-version = "0.1.2"
+version = "0.1.5"
 edition = "2021"
 [dependencies]
 eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow"] }
