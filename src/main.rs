@@ -1,11 +1,20 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod brand;
+mod broadcast;
 mod config;
 mod demod;
 mod engine;
+mod markers;
+mod messages;
+mod monitor;
 mod packet;
+mod pager;
+mod peaks;
 mod sdr;
+mod sms;
 mod spectrum;
+mod trace;
+mod traffic;
 mod ui;
 mod voice;
 use config::Settings;
@@ -27,7 +36,10 @@ fn launch() -> Result<(), String> {
     let mut cfg = Settings::load();
     let mode = args.next().unwrap_or_default();
     let mode = mode.to_string_lossy();
-    if matches!(&*mode, "--capture" | "--probe" | "--decode") {
+    if matches!(
+        &*mode,
+        "--capture" | "--receive-messages" | "--probe" | "--decode"
+    ) {
         let out = PathBuf::from(args.next().ok_or("Укажите папку результата")?);
         if !out.is_absolute() {
             return Err("Укажите абсолютный путь".into());
@@ -42,6 +54,9 @@ fn launch() -> Result<(), String> {
                 }
                 "--decode" => engine::Source::Replay(args.next().ok_or("Укажите файл RDV")?.into()),
                 _ => {
+                    if mode == "--receive-messages" {
+                        cfg.messages = true;
+                    }
                     let seconds = args
                         .next()
                         .and_then(|v| v.to_string_lossy().parse::<u32>().ok())

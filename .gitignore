@@ -4,6 +4,8 @@
 *.pdb
 *.wav
 *.rdv
+*.pcap
+*.pcapng
 *.cs8
 *.iq
 *.raw
@@ -12,8 +14,14 @@
 *.zip
 *.writing
 settings.json
+settings-dev.json
 session.json
 iridium-result.json
+messages-status.*
+messages.txt
+messages.csv
+data.csv
+markers.csv
 .env*
 .vscode/
 .idea/

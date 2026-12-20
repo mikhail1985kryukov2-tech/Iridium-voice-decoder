@@ -42,7 +42,7 @@ fn plausible(x: u32, n: u32, g: u32, two: bool) -> bool {
     }
     false
 }
-pub fn parse(b: &Burst) -> Option<Frame> {
+fn slot(b: &Burst) -> Option<([u32; 3], &[u8])> {
     if !valid_metadata(b.time, b.hz, b.confidence) {
         return None;
     }
@@ -64,19 +64,51 @@ pub fn parse(b: &Burst) -> Option<Frame> {
         let idx = usize::from(n >= 7) + usize::from(n >= 20);
         cols[idx] = (cols[idx] << 1) | u32::from(head[k ^ 1] - b'0');
     }
-    // Downlink voice frame type 0 has an all-zero first codeword.
-    if cols[0].count_ones() > 1
+    Some((cols, &p[70..]))
+}
+
+/// Require zero syndromes on all transmitted LCW bits. The omitted parity
+/// bit in the middle word can take either value, with no received bit changed.
+pub(super) fn strict_lcw(b: &Burst) -> Option<(u8, &[u8])> {
+    let ([a, b, c], payload) = slot(b)?;
+    if remainder(a, 29) != 0
+        || remainder(c, 41) != 0
+        || !(0..=1).any(|end| remainder((b << 1) | end, 465) == 0)
+    {
+        return None;
+    }
+    Some(((a >> 4) as u8, payload))
+}
+
+pub(super) fn raw_payload(b: &Burst, ft: u8) -> Option<&[u8]> {
+    if !matches!(ft, 0 | 2) {
+        return None;
+    }
+    let (cols, payload) = slot(b)?;
+    // Only the requested traffic type is eligible. All three codewords must pass.
+    let shifted = u32::from(ft) << 4;
+    let expected = shifted | remainder(shifted, 29);
+    if (cols[0] ^ expected).count_ones() > 1
         || !plausible(cols[2], 26, 41, false)
         || !(0..=1).any(|end| plausible(2 * cols[1] + end, 14, 465, true))
     {
         return None;
     }
+    Some(payload)
+}
+
+pub(super) fn payload_octets(payload: &[u8]) -> [u8; 39] {
     let mut data = [0u8; 39];
-    for (out, wire) in data.iter_mut().zip(p[70..].as_chunks::<8>().0.iter()) {
+    for (out, wire) in data.iter_mut().zip(payload.as_chunks::<8>().0.iter()) {
         for (i, pair) in wire.as_chunks::<2>().0.iter().enumerate() {
             *out |= (((pair[0] - b'0') << 1) | (pair[1] - b'0')) << (2 * i);
         }
     }
+    data
+}
+
+pub fn parse(b: &Burst) -> Option<Frame> {
+    let data = payload_octets(raw_payload(b, 0)?);
     if data.iter().all(|x| *x == data[0]) {
         return None;
     }

@@ -5,6 +5,7 @@ use crate::{
     spectrum::{Row, N},
 };
 use eframe::egui::{self, *};
+mod overlay;
 use std::{
     os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
@@ -77,6 +78,33 @@ fn open_directory(path: &Path, create: bool) -> Result<(), String> {
         return Err(format!("Проводник · ошибка {}", result as isize));
     }
     Ok(())
+}
+
+fn pcap_ready(path: &Path) -> bool {
+    // Classic PCAP starts with a 24-byte file header. Wait until at least
+    // one record (16-byte header and nonempty body) is on disk.
+    path.is_absolute() && path.metadata().is_ok_and(|m| m.is_file() && m.len() > 40)
+}
+
+fn open_wireshark(path: &Path) -> Result<(), String> {
+    if !pcap_ready(path) {
+        return Err("Файл bursts.pcap недоступен или ещё не содержит пакетов.".into());
+    }
+    let exe = std::env::var_os("ProgramFiles")
+        .map(PathBuf::from)
+        .filter(|root| root.is_absolute())
+        .ok_or("Не найден полный путь к Program Files.")?
+        .join("Wireshark")
+        .join("Wireshark.exe");
+    if !exe.is_file() {
+        return Err(format!("Wireshark не найден · {}", exe.display()));
+    }
+    std::process::Command::new(exe)
+        .args(["-n", "-r"])
+        .arg(path)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Не удалось открыть Wireshark · {e}"))
 }
 
 fn packets_dialog() -> Option<PathBuf> {
@@ -245,6 +273,7 @@ fn key(ui: &mut Ui, r: Rect, title: &str, fill: Color32, fg: Color32, enabled: b
     }
 }
 struct Chart {
+    labels: overlay::Labels,
     image: ColorImage,
     texture: Option<TextureHandle>,
     count: usize,
@@ -258,6 +287,7 @@ struct Chart {
 impl Chart {
     fn new(cfg: &Settings) -> Self {
         Self {
+            labels: overlay::Labels::new(cfg),
             image: ColorImage::new([N, ROWS], Color32::from_rgb(7, 15, 28)),
             texture: None,
             count: 0,
@@ -269,7 +299,8 @@ impl Chart {
             zoom: cfg.zoom as usize,
         }
     }
-    fn feed(&mut self, row: Row) {
+    fn feed(&mut self, row: Row, ms: u64) {
+        self.labels.observe(&row, ms);
         self.image.pixels.copy_within(0..(ROWS - 1) * N, N);
         let mut sorted = row;
         let floor = *sorted
@@ -316,8 +347,8 @@ impl Chart {
                 t.id(),
                 Rect::from_min_max(pos2(a.left(), mid + 1.), a.max),
                 Rect::from_min_max(
-                    pos2(first as f32 / N as f32, 0.),
-                    pos2((first + bins) as f32 / N as f32, 1.),
+                    pos2((first as f32 + 0.5) / N as f32, 0.),
+                    pos2(((first + bins) as f32 + 0.5) / N as f32, 1.),
                 ),
                 Color32::WHITE,
             );
@@ -391,7 +422,7 @@ impl Chart {
             let mut curve = Vec::with_capacity(N);
             let mut mesh = Mesh::default();
             for (i, &value) in self.level[first..first + bins].iter().enumerate() {
-                let xx = a.left() + i as f32 * a.width() / (bins - 1) as f32;
+                let xx = a.left() + i as f32 * a.width() / bins as f32;
                 let top = pos2(xx, y(value));
                 curve.push(top);
                 mesh.colored_vertex(top, Color32::from_rgba_unmultiplied(55, 220, 207, 70));
@@ -407,12 +438,14 @@ impl Chart {
             }
             p.add(Shape::mesh(mesh));
             p.add(Shape::line(curve, Stroke::new(1.3_f32, ACC)));
-            if let Some(pos) = ui.allocate_rect(a, Sense::hover()).hover_pos() {
+            let response = ui.allocate_rect(a, Sense::click());
+            let focus = self.labels.draw(ui, &response, a, mid, view);
+            if let Some(pos) = response.hover_pos().filter(|_| !focus) {
                 let u = ((pos.x - a.left()) / a.width()).clamp(0., 1.);
-                let i = first + (u * (bins - 1) as f32).round() as usize;
+                let i = first + ((u * bins as f32).round() as usize).min(bins - 1);
                 p.vline(pos.x, a.y_range(), Stroke::new(1.0_f32, TEXT));
                 let b = Rect::from_min_size(
-                    pos2((pos.x + 6.).min(a.right() - 185.), a.top() + 6.),
+                    pos2((pos.x + 6.).min(a.right() - 185.), mid + 6.),
                     vec2(180., 27.),
                 );
                 p.rect_filled(b, 5., PANEL);
@@ -429,6 +462,13 @@ impl Chart {
         right(&p, pos2(a.left() - 5., a.bottom() + 12.), "МГц", 11., DIM);
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pane {
+    Spectrum,
+    Messages,
+    Data,
+    Marks,
+}
 struct Desk {
     cfg: Settings,
     draft: Settings,
@@ -440,6 +480,8 @@ struct Desk {
     last_dir: Option<PathBuf>,
     error: String,
     replay: bool,
+    pane: Pane,
+    inbox: crate::messages::Shared,
     close: bool,
     playing: Option<Instant>,
     preview: Option<PathBuf>,
@@ -462,6 +504,8 @@ impl Desk {
             last_dir: None,
             error: String::new(),
             replay: false,
+            pane: Pane::Spectrum,
+            inbox: Default::default(),
             close: false,
             playing: None,
             preview,
@@ -486,8 +530,15 @@ impl Desk {
         self.playing = None;
         play(None);
         let cfg = self.cfg.clone();
-        self.chart = Chart::new(&cfg);
-        self.job = Some(engine::start(cfg, source));
+        let mut next = Chart::new(&cfg);
+        next.labels.options_from(&self.chart.labels);
+        self.chart = next;
+        let job = engine::start(cfg, source);
+        self.inbox = job.meter.inbox.clone();
+        if self.replay {
+            self.pane = Pane::Spectrum;
+        }
+        self.job = Some(job);
     }
     fn poll(&mut self, ctx: &Context) {
         if let Some(deadline) = self.playing {
@@ -502,17 +553,24 @@ impl Desk {
         self.packets = job.meter.packets.load(Ordering::Acquire);
         self.bursts = job.meter.bursts.load(Ordering::Acquire);
         for r in job.spectrum.try_iter() {
-            self.chart.feed(r);
+            self.chart.feed(r, self.ms);
         }
+        self.chart.labels.collect(&job.meter.marks, self.ms);
         if job.task.is_finished() {
             let job = self.job.take().unwrap();
             self.last_dir = job.meter.directory.get().cloned();
             match job.task.join() {
                 Ok(Ok(out)) => {
+                    self.chart.labels.collect(&job.meter.marks, out.capture_ms);
                     self.ms = out.capture_ms;
                     self.bursts = out.bursts;
                     self.packets = out.packets;
                     self.error = out.warning.clone().unwrap_or_default();
+                    if !self.replay {
+                        if let Err(e) = self.chart.labels.write(&out.dir) {
+                            self.error = format!("{} Запись меток · {e}", self.error);
+                        }
+                    }
                     self.output = Some(out);
                 }
                 Ok(Err(e)) => self.error = e,
@@ -657,7 +715,7 @@ impl Desk {
         let y = r.top();
         let width = r.width() + 7.;
         let s = &mut self.cfg;
-        let old = (s.freq, s.rate, s.bandwidth);
+        let old = (s.freq, s.rate, s.bandwidth, s.messages);
         let old_zoom = s.zoom;
         let col = |from: f32, to: f32| {
             Rect::from_min_size(
@@ -682,6 +740,8 @@ impl Desk {
             ("Верхняя часть", 1624.0, 8_000_000, 5_000_000),
             ("Обзор 1621,8", 1621.8, 12_000_000, 10_000_000),
             ("Узкий 1624,415", 1624.415, 2_048_000, 1_750_000),
+            ("Голос + данные", 1621.25, 12_000_000, 12_000_000),
+            ("Пейджинг", 1625.5, 4_000_000, 3_500_000),
         ];
         let s_driver = s.driver;
         let default_rate = s.rates()[0];
@@ -694,10 +754,16 @@ impl Desk {
         };
         let preset_name = presets
             .iter()
-            .filter(|&&(_, _, r, _)| s_driver == 0 || r == 8_000_000 || r == 2_048_000)
+            .filter(|&&(_, _, r, _)| {
+                s_driver == 0
+                    || r == 8_000_000
+                    || r == 2_048_000
+                    || (r == 4_000_000 && s.freq == 1625.5)
+            })
             .find(|&&(_, f, r, w)| {
                 let (f, rate, b) = profile(f, r, w);
-                (s.freq - f).abs() < 0.0000005
+                (s.messages || (f != 1621.25 && f != 1625.5))
+                    && (s.freq - f).abs() < 0.0000005
                     && s.rate == rate
                     && (s.bandwidth == b || (b != 0 && s.width() == b))
             })
@@ -737,7 +803,7 @@ impl Desk {
                     .selected_text(preset_name)
                     .show_ui(ui, |ui| {
                         for (i, (label, f, r, w)) in presets.into_iter().enumerate() {
-                            if s.driver != 0 && ![2, 3, 4, 6].contains(&i) {
+                            if s.driver != 0 && ![2, 3, 4, 6, 8].contains(&i) {
                                 continue;
                             }
                             let (f, rate, b) = profile(f, r, w);
@@ -756,7 +822,10 @@ impl Desk {
                                 s.freq = f;
                                 s.rate = rate;
                                 s.bandwidth = b;
-                                if i == 0 {
+                                if i >= 7 {
+                                    s.messages = true;
+                                }
+                                if i == 0 || i >= 7 {
                                     s.zoom = 1;
                                 }
                             }
@@ -824,9 +893,11 @@ impl Desk {
                     }
                 });
         });
-        let changed = old != (s.freq, s.rate, s.bandwidth);
+        let changed = old != (s.freq, s.rate, s.bandwidth, s.messages);
         if changed {
-            self.chart = Chart::new(s);
+            let mut next = Chart::new(s);
+            next.labels.options_from(&self.chart.labels);
+            self.chart = next;
         }
         if changed || old_zoom != s.zoom {
             self.chart.zoom = s.zoom as usize;
@@ -971,6 +1042,14 @@ impl Desk {
             .or_else(|| Some(Path::new(self.cfg.output.trim())))
     }
 
+    fn session_pcap(&self) -> Option<PathBuf> {
+        // Never pick up an unrelated capture from the default output folder.
+        if self.replay || (self.job.is_none() && self.output.is_none() && self.last_dir.is_none()) {
+            return None;
+        }
+        self.folder().map(|dir| dir.join("bursts.pcap"))
+    }
+
     fn footer(&mut self, ui: &mut Ui, r: Rect) {
         let p = ui.painter().clone();
         let y = r.center().y;
@@ -1023,6 +1102,12 @@ impl Desk {
                         note = format!("{} МГц", mhz(e.freq as f64 / 1e6));
                     }
                 }
+            } else if let Some(t) = result.messages.filter(|t| t.data() > 0) {
+                note = if t.complete() > 0 {
+                    format!("Сообщений  {}", t.complete())
+                } else {
+                    format!("Кадров данных  {}", t.data())
+                };
             } else if self.packets == 0 {
                 note = "Нет голосовых кадров".into();
             } else {
@@ -1034,6 +1119,8 @@ impl Desk {
                 format!("{} · нет кодека", rdv_size(self.packets))
             } else if self.replay {
                 "RDV → WAV".into()
+            } else if self.cfg.messages && self.pane != Pane::Spectrum {
+                "Приём данных".into()
             } else if self.cfg.packets && self.ms > 0 {
                 rdv_size(self.packets)
             } else if self.packets == 0 {
@@ -1132,6 +1219,154 @@ impl Desk {
         }
     }
 
+    fn tabs(&mut self, ui: &mut Ui, r: Rect) {
+        let t = self.inbox.lock().unwrap().stats;
+        let y = r.center().y;
+        for (pane, x, w, label) in [
+            (Pane::Spectrum, 0., 82., "Спектр".to_string()),
+            (
+                Pane::Messages,
+                88.,
+                142.,
+                format!("Сообщения  {}", t.complete()),
+            ),
+            (Pane::Data, 236., 132., format!("Данные  {}", t.data())),
+            (
+                Pane::Marks,
+                374.,
+                116.,
+                format!("Метки  {}", self.chart.labels.len()),
+            ),
+        ] {
+            let selected = self.pane == pane;
+            let rect = Rect::from_min_size(pos2(r.left() + x, y - 13.), vec2(w, 26.));
+            if key(
+                ui,
+                rect,
+                &label,
+                if selected { LINE } else { BASE },
+                if selected { ACC } else { DIM },
+                true,
+            ) {
+                self.pane = pane;
+            }
+        }
+        let busy = self.job.is_some();
+        let cb = Rect::from_min_size(pos2(r.right() - 137., y - 13.), vec2(137., 26.));
+        ui.scope_builder(UiBuilder::new().max_rect(cb), |ui| {
+            let enabled =
+                ui.add_enabled(!busy, Checkbox::new(&mut self.cfg.messages, "Текст и данные"));
+            if enabled.changed() {
+                if let Err(e) = self.cfg.save() {
+                    self.error = e;
+                }
+            }
+            enabled.on_hover_text("SMS и пейджинг сохраняются в TXT и CSV. В bursts.pcap попадают части SMS с исходными адресами. Для SBD учитываются сегменты и байты.");
+        });
+        if self.cfg.messages || t.complete() > 0 || t.data() > 0 {
+            let stats = format!(
+                "SMS  {}     MSG  {}     SBD  {}",
+                t.sms, t.pages, t.sbd_segments
+            );
+            let free = cb.left() - r.left() - 509.;
+            if ui
+                .painter()
+                .layout_no_wrap(stats.clone(), FontId::proportional(13.), DIM)
+                .size()
+                .x
+                <= free
+            {
+                text(ui.painter(), pos2(r.left() + 501., y), stats, 13., DIM);
+            }
+        }
+    }
+
+    fn inbox_view(&self, ui: &mut Ui, r: Rect) {
+        let pcap = self.session_pcap().filter(|path| pcap_ready(path));
+        let mut open = false;
+        let inbox = self.inbox.lock().unwrap();
+        let t = inbox.stats;
+        let connected = self.cfg.messages && !self.replay;
+        let data = self.pane == Pane::Data;
+        let entries = if data { &inbox.data } else { &inbox.entries };
+        ui.painter().rect_filled(r, 5., PANEL);
+        ui.scope_builder(UiBuilder::new().max_rect(r.shrink(8.)), |ui| {
+            ui.set_clip_rect(r.shrink(4.));
+            ui.horizontal_wrapped(|ui| {
+                if data {
+                    for (name, value) in [
+                        ("IBC", t.ibc_frames), ("IRA", t.ira_frames), ("ISY", t.isy_frames),
+                        ("IIP", t.iip_frames), ("IDA", t.ida_frames), ("IMS", t.ims_frames),
+                        ("Пустых IMS", t.ims_empty),
+                    ] {
+                        ui.colored_label(DIM, format!("{name}  {value}"));
+                    }
+                } else {
+                    ui.colored_label(DIM, format!(
+                        "SMS  {}    Части SMS  {}       MSG  {}    Части MSG  {}       Без текста  {}",
+                        t.sms, t.sms_parts, t.pages, t.pager_parts, t.pages_opaque
+                    ));
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                let button = ui.add_enabled(pcap.is_some(), Button::new("Wireshark").small());
+                open = button.clicked();
+                if pcap.is_some() {
+                    button.on_hover_text("Открыть bursts.pcap этого сеанса. Для новых пакетов откройте файл повторно.");
+                } else {
+                    button.on_disabled_hover_text("Кнопка станет доступна после записи первого пакета в bursts.pcap.");
+                }
+                ui.colored_label(DIM, "Фильтр SMS");
+                ui.monospace("gsm_sms");
+                if data {
+                    ui.separator();
+                    ui.colored_label(DIM, format!("Сигн. SMS  {}", t.sms_signals))
+                        .on_hover_text("Кадры сигнализации SMS, включая продолжения CP-DATA");
+                    ui.colored_label(DIM, format!("SBD  {} сегм. / {} Б", t.sbd_segments, t.sbd_bytes));
+                }
+            });
+            ui.separator();
+            if let Some(e) = &inbox.error {
+                ui.colored_label(RED, e);
+            }
+            if entries.is_empty() {
+                ui.colored_label(
+                    DIM,
+                    if self.replay {
+                        "В RDV только голос"
+                    } else if !connected {
+                        "Приём текста и данных выключен"
+                    } else if data {
+                        "Нет подтверждённых кадров данных"
+                    } else {
+                        "Нет полных сообщений"
+                    },
+                );
+            }
+            ScrollArea::vertical()
+                .id_salt(("local_messages",data))
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    for item in entries.iter().rev() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.monospace(format!("+{}.{:03}", time(item.ms), item.ms % 1000));
+                            ui.colored_label(ACC, item.kind);
+                            ui.colored_label(DIM, format!("{:.6} МГц", item.hz as f64 / 1e6));
+                            if data {ui.label(&item.text);}
+                        });
+                        if !data{ui.add(Label::new(&item.text).selectable(true).wrap());}
+                        ui.separator();
+                    }
+                });
+        });
+        drop(inbox);
+        if let Some(path) = pcap.filter(|_| open) {
+            if let Err(e) = open_wireshark(&path) {
+                alert(&e);
+            }
+        }
+    }
+
     fn page(&mut self, ui: &mut Ui) {
         let area = ui.max_rect().shrink2(vec2(10., 0.));
         let row = |start: f32, height: f32| {
@@ -1142,8 +1377,19 @@ impl Desk {
         };
         self.controls(ui, row(0., 44.));
         self.tuning(ui, row(48., 46.), self.job.is_some());
-        let plot = Rect::from_min_max(area.min + vec2(0., 94.), area.max - vec2(0., 41.));
-        self.chart.paint(ui, plot);
+        self.tabs(ui, row(99., 31.));
+        let plot = Rect::from_min_max(area.min + vec2(0., 133.), area.max - vec2(0., 41.));
+        if self.pane == Pane::Marks {
+            if self.chart.labels.list(ui, plot.shrink2(vec2(0., 3.))) {
+                self.pane = Pane::Spectrum;
+                self.chart.zoom = 1;
+                self.cfg.zoom = 1;
+            }
+        } else if self.pane != Pane::Spectrum {
+            self.inbox_view(ui, plot.shrink2(vec2(0., 3.)));
+        } else {
+            self.chart.paint(ui, plot);
+        }
         ui.painter().hline(
             area.x_range(),
             area.bottom() - 41.,
@@ -1263,6 +1509,7 @@ mod tests {
     fn session_folder_wins_over_default() {
         let mut desk = Desk::new(Settings::default(), None);
         assert_eq!(desk.folder(), Some(Path::new(&desk.cfg.output)));
+        assert_eq!(desk.session_pcap(), None);
         let dest = PathBuf::from(r"C:\Приём\2026-02-21 21-55-33");
         let meter = std::sync::Arc::new(engine::Meter::default());
         let (_, spectrum) = std::sync::mpsc::channel();
@@ -1273,11 +1520,16 @@ mod tests {
             task,
         });
         assert_eq!(desk.folder(), None);
+        assert_eq!(desk.session_pcap(), None);
         meter.directory.set(dest.clone()).unwrap();
         assert_eq!(desk.folder(), Some(dest.as_path()));
+        assert_eq!(desk.session_pcap(), Some(dest.join("bursts.pcap")));
         let job = desk.job.take().unwrap();
         desk.last_dir = job.meter.directory.get().cloned();
         assert!(job.task.join().unwrap().is_err());
         assert_eq!(desk.folder(), Some(dest.as_path()));
+        assert_eq!(desk.session_pcap(), Some(dest.join("bursts.pcap")));
+        desk.replay = true;
+        assert_eq!(desk.session_pcap(), None);
     }
 }

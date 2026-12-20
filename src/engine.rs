@@ -1,6 +1,8 @@
 use crate::{
     config::{session_path, Settings},
-    demod, packet, sdr,
+    demod, markers,
+    messages::{self, Collector},
+    packet, sdr,
     spectrum::{Row, Spectrum},
     voice::{self, Clip, Frame},
 };
@@ -22,6 +24,8 @@ use std::{
 #[derive(Default)]
 pub struct Meter {
     pub directory: std::sync::OnceLock<PathBuf>,
+    pub inbox: messages::Shared,
+    pub marks: markers::Shared,
     pub stop: Arc<AtomicBool>,
     pub ms: AtomicU64,
     pub bursts: AtomicU64,
@@ -63,6 +67,8 @@ pub struct Output {
     #[serde(skip)]
     pub dir: PathBuf,
     pub capture_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub messages: Option<messages::Totals>,
     pub bursts: u64,
     pub packets: u64,
     pub rdv_records: Option<u64>,
@@ -131,7 +137,7 @@ fn run(
     };
     let codec_error = match codec_check {
         Ok(()) => None,
-        Err(e) if matches!(source, Source::Radio(_)) && cfg.packets => {
+        Err(e) if matches!(source, Source::Radio(_)) && (cfg.packets || cfg.messages) => {
             m.packets_only.store(true, Ordering::Release);
             Some(e)
         }
@@ -156,7 +162,15 @@ fn run(
         }
         Source::Radio(seconds) => {
             let dir = m.open_directory(root)?;
-            let (frames, warning) = capture(&hw, &dir, seconds, cfg.packets, m.clone(), spec)?;
+            let (frames, warning) = capture(
+                &hw,
+                &dir,
+                seconds,
+                cfg.packets,
+                cfg.messages,
+                m.clone(),
+                spec,
+            )?;
             let records = if cfg.packets {
                 let bytes = fs::metadata(dir.join("packets.rdv")).map_err(io)?.len();
                 let n = packet::record_count(bytes)?;
@@ -182,8 +196,18 @@ fn run(
             .map_err(|e| format!("{e} · {}", dir.display()))?
     };
     let (wav_seconds, excerpt) = combine(&dir, &clips)?;
+    let messages = if cfg.messages && kind != "rdv" {
+        let inbox = m.inbox.lock().unwrap();
+        if let Some(err) = &inbox.error {
+            warning = Some(warning.map_or_else(|| err.clone(), |w| format!("{w} {err}")));
+        }
+        Some(inbox.stats)
+    } else {
+        None
+    };
     let output = Output {
         dir: dir.clone(),
+        messages,
         capture_ms: m.ms.load(Ordering::Acquire),
         packets,
         rdv_records,
@@ -232,6 +256,7 @@ fn capture(
     dir: &Path,
     seconds: u32,
     keep: bool,
+    text_enabled: bool,
     m: Arc<Meter>,
     spec: SyncSender<Row>,
 ) -> Result<(Vec<Frame>, Option<String>), String> {
@@ -248,39 +273,72 @@ fn capture(
     let freq = hw.freq;
     let [low, high] = capture_band(freq, hw.bandwidth);
     let count = m.clone();
+    let mut messages = text_enabled.then(|| Collector::new(dir, m.inbox.clone()));
+    let mut log = text_enabled.then(|| crate::monitor::Log::new(dir, m.inbox.clone()));
+    let simplex = text_enabled && high >= 1_626_000_000 && low <= 1_626_500_000;
     let decode = thread::spawn(move || -> Result<Vec<Frame>, String> {
         let mut all: Vec<Frame> = Vec::new();
-        let mut tail: Vec<demod::Burst> = Vec::new();
+        let mut tail: Vec<(demod::Burst, bool)> = Vec::new();
+        let mut last_time = 0.0;
+        let mut channel = Recent::default();
         let mut radio = Recent::default();
         let mut accepted = Recent::default();
+        let mut marks = markers::Batch::default();
+        let mut pulses = text_enabled.then(|| demod::pulse::Detector::new(rate, freq, low, high));
         // One final iteration flushes detections held back for the next block.
         for block in worker.into_iter().map(Some).chain(std::iter::once(None)) {
             let mut list = std::mem::take(&mut tail);
             if let Some((start, buf)) = block {
                 let origin = start as f64 / rate as f64;
-                for mut burst in demod::demod(&buf, rate, freq) {
+                last_time = origin + buf.len() as f64 / (2. * rate as f64);
+                let long = if simplex {
+                    demod::demod_messages(&buf, rate, freq)
+                } else {
+                    Vec::new()
+                };
+                let short = demod::demod(&buf, rate, freq, text_enabled, pulses.as_mut());
+                if let (Some(p), Some(rec)) = (pulses.as_mut(), log.as_mut()) {
+                    p.refine(&buf, rate, freq, origin);
+                    for (t, hz, evidence) in p.events.drain(..) {
+                        rec.pulse(t, hz, evidence);
+                    }
+                }
+                for (mut burst, page) in short
+                    .into_iter()
+                    .map(|b| (b, false))
+                    .chain(long.into_iter().map(|b| (b, true)))
+                {
                     if !(low..=high).contains(&burst.hz) {
                         continue;
                     }
                     let overlap = burst.time >= 1.0;
                     burst.time += origin;
                     if overlap {
-                        tail.push(burst);
+                        tail.push((burst, page));
                     } else {
-                        list.push(burst);
+                        list.push((burst, page));
                     }
                 }
             }
-            list.sort_by(|a, b| {
+            list.sort_by(|(a, _), (b, _)| {
                 a.time
                     .total_cmp(&b.time)
                     .then_with(|| b.confidence.cmp(&a.confidence))
             });
-            for burst in list {
+            for (burst, page) in list {
                 if radio.first(burst.time, burst.hz) {
                     count.bursts.fetch_add(1, Ordering::Release);
                 }
-                let Some(f) = packet::parse(&burst) else {
+                let frame = if page { None } else { packet::parse(&burst) };
+                if let (Some(inbox), Some(rec)) = (messages.as_mut(), log.as_mut()) {
+                    if !page || channel.first(burst.time, burst.hz) {
+                        let label = inbox
+                            .push(&burst, page)
+                            .or_else(|| frame.as_ref().map(|_| "Голос"));
+                        rec.burst(&burst, page, label, inbox);
+                    }
+                }
+                let Some(f) = frame else {
                     continue;
                 };
                 if !accepted.first(f.time, f.hz) {
@@ -292,9 +350,22 @@ fn capture(
                 if let Some(w) = file.as_mut() {
                     packet::write_frame(w, &f).map_err(io)?;
                 }
+                if !text_enabled {
+                    marks.push(f.time, f.hz, "Голос");
+                }
                 all.push(f);
                 count.packets.store(all.len() as u64, Ordering::Release);
             }
+            if let Some(rec) = log.as_mut() {
+                rec.publish(&mut marks);
+            }
+            marks.publish(&count.marks);
+            if let Some(inbox) = messages.as_mut() {
+                inbox.publish(last_time);
+            }
+        }
+        if let Some(inbox) = messages.as_mut() {
+            inbox.publish(f64::INFINITY);
         }
         if let Some(f) = file {
             f.sync_all().map_err(io)?;
@@ -307,7 +378,11 @@ fn capture(
     let reader = thread::spawn(move || sdr::stream(&config, stop, tx));
     let mut fft = Spectrum::new();
     let block = rate as usize * 2;
-    let overlap = block / 50;
+    let overlap = if simplex {
+        block * demod::MESSAGE_OVERLAP_MS / 1000
+    } else {
+        block / 50
+    };
     let mut buf = Vec::with_capacity(block + overlap);
     let mut actual = 0u64;
     let mut base = 0u64;

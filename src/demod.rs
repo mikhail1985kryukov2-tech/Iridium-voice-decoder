@@ -4,6 +4,9 @@
 use rustfft::{num_complex::Complex32 as C, Fft, FftPlanner};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
+pub mod pulse;
+mod ring;
+
 const BAUD: f32 = 25_000.;
 const CHANNEL_RATE: f32 = 200_000.;
 const SPS: usize = 8;
@@ -15,6 +18,14 @@ const PREAMBLE: [f32; 28] = [
 ];
 const PHASE_BITS: [&str; 4] = ["00", "10", "11", "01"];
 
+/// Keep at least 24 ms on both sides of the UW assignment boundary.
+pub const MESSAGE_OVERLAP_MS: usize = 48;
+const MSG_LOW: u64 = 1_626_000_000;
+const MSG_HIGH: u64 = 1_626_500_000;
+const MSG_SYNC: &str = "00110011111100110011001111110011";
+const MSG_HEADER: usize = PREAMBLE.len() + 16;
+const MSG_MAX: usize = MSG_HEADER + 15 * 32;
+
 #[derive(Debug, Clone)]
 pub struct Burst {
     /// Time of the unique word in seconds from the first input sample.
@@ -22,6 +33,13 @@ pub struct Burst {
     pub hz: u64,
     pub confidence: u8,
     pub bits: String,
+}
+
+/// A short IRA can also qualify for the duplex energy gate. Its tail in
+/// the fixed-length buffer is not part of the 96-bit system header.
+pub fn ring_header(b: &Burst) -> bool {
+    (MSG_LOW..=MSG_HIGH).contains(&b.hz)
+        && b.bits.as_bytes().get(..120).is_some_and(ring::valid_header)
 }
 
 #[inline]
@@ -36,12 +54,18 @@ fn median(x: &mut [f32]) -> f32 {
 
 /// 40 ms windows or longer work best. Caller normally provides one second
 /// with overlap and deduplicates bursts crossing block boundaries by time.
-pub fn demod(iq: &[u8], rate: u32, center: u64) -> Vec<Burst> {
+pub fn demod(
+    iq: &[u8],
+    rate: u32,
+    center: u64,
+    data: bool,
+    pulses: Option<&mut pulse::Detector>,
+) -> Vec<Burst> {
     if !(1_000_000..=20_000_000).contains(&rate) || iq.len() / 2 < rate as usize / 50 {
         return Vec::new();
     }
     let mut planner = FftPlanner::new();
-    let events = detect(iq, rate as usize, &mut planner);
+    let events = detect(iq, rate as usize, &mut planner, data, pulses);
     if events.is_empty() {
         return Vec::new();
     }
@@ -118,11 +142,21 @@ pub fn demod(iq: &[u8], rate: u32, center: u64) -> Vec<Burst> {
     result
 }
 
+fn fft_width(rate: usize) -> usize {
+    ((rate as f64 * 0.000012).round() as usize) * 4
+}
+
 /// Each column holds one approximately 41.67 kHz channel. Sum ten tapered
 /// spectra per millisecond and normalize each channel by its own noise floor.
-fn detect(iq: &[u8], rate: usize, planner: &mut FftPlanner<f32>) -> Vec<(usize, f64)> {
+fn detect(
+    iq: &[u8],
+    rate: usize,
+    planner: &mut FftPlanner<f32>,
+    data: bool,
+    mut pulses: Option<&mut pulse::Detector>,
+) -> Vec<(usize, f64)> {
     let rows = ((iq.len() / 2) as u64 * 1000 / rate as u64) as usize;
-    let n = ((rate as f64 * 0.000012).round() as usize) * 4;
+    let n = fft_width(rate);
     let cols = n / 2;
     let plan = planner.plan_fft_forward(n);
     let mut scratch = vec![C::default(); plan.get_inplace_scratch_len()];
@@ -141,6 +175,10 @@ fn detect(iq: &[u8], rate: usize, planner: &mut FftPlanner<f32>) -> Vec<(usize, 
                 *x = sample(y) * *w;
             }
             plan.process_with_scratch(&mut v, &mut scratch);
+            // The overlap is analysed as the beginning of the next second.
+            if let Some(p) = pulses.as_deref_mut().filter(|_| m < 1000) {
+                p.observe(&v);
+            }
             for (e, x) in energy.iter_mut().zip(&v) {
                 *e += x.norm_sqr();
             }
@@ -160,27 +198,42 @@ fn detect(iq: &[u8], rate: usize, planner: &mut FftPlanner<f32>) -> Vec<(usize, 
     }
     let mut out = Vec::new();
     for j in 1..cols - 1 {
-        let mut i = 0;
-        while i < rows {
-            if levels[j][i] <= 3.7 {
-                i += 1;
-                continue;
+        // A second pass on existing energy bins can recover a weak IDA
+        // fragment. Retain the original timing for stronger detections.
+        let start = out.len();
+        let passes = if data { 2 } else { 1 };
+        for &(edge, avg) in &[(3.7, 5.), (2.5, 3.7)][..passes] {
+            let strong_end = out.len();
+            let mut i = 0;
+            while i < rows {
+                if levels[j][i] <= edge {
+                    i += 1;
+                    continue;
+                }
+                let begin = i;
+                while i < rows && levels[j][i] > edge {
+                    i += 1;
+                }
+                if !(5..=11).contains(&(i - begin)) {
+                    continue;
+                }
+                let sum = |col: usize| levels[col][begin..i].iter().sum::<f32>();
+                let strength = sum(j);
+                if strength < avg * (i - begin) as f32
+                    || strength <= sum(j - 1)
+                    || strength < sum(j + 1)
+                {
+                    continue;
+                }
+                let offset = (2. * j as f64 + 1. - cols as f64) * rate as f64 / n as f64;
+                if out[start..strong_end]
+                    .iter()
+                    .any(|&(ms, _)| begin.abs_diff(ms) <= 3)
+                {
+                    continue;
+                }
+                out.push((begin, offset));
             }
-            let begin = i;
-            while i < rows && levels[j][i] > 3.7 {
-                i += 1;
-            }
-            if !(5..=11).contains(&(i - begin)) {
-                continue;
-            }
-            let sum = |col: usize| levels[col][begin..i].iter().sum::<f32>();
-            let strength = sum(j);
-            if strength < 5. * (i - begin) as f32 || strength <= sum(j - 1) || strength < sum(j + 1)
-            {
-                continue;
-            }
-            let offset = (2. * j as f64 + 1. - cols as f64) * rate as f64 / n as f64;
-            out.push((begin, offset));
         }
     }
     out.sort_unstable_by_key(|e| e.0);
@@ -312,31 +365,41 @@ fn decode(
         sym[i] = v;
         power[i] = v.norm_sqr();
     }
+    let (correction, bits, confidence) = decisions(&sym, median(&mut power))?;
+    Some((
+        start,
+        offset + (residual + correction) * BAUD / TAU,
+        bits,
+        confidence,
+    ))
+}
+
+fn decisions(sym: &[C], cap: f32) -> Option<(f32, String, u8)> {
     // Fourth-power carrier tracking removes QPSK data; suppress outliers
     // before averaging to reduce the effect of neighboring-channel pulses.
-    let cap = median(&mut power);
     if cap < 1e-12 {
         return None;
     }
-    let mut track = [C::default(); NSYM + 1];
+    let mut track = [C::default(); MSG_MAX + 1];
     for (i, v) in sym.iter().enumerate() {
         let p = v.norm_sqr().max(1e-14);
         let v2 = *v * *v;
         track[i + 1] = track[i] + v2 * v2 * (cap.min(p) / (p * p));
     }
-    let mut phase = [0.; NSYM];
+    let mut angles = [0.; MSG_MAX];
+    let phase = &mut angles[..sym.len()];
     for (i, x) in phase.iter_mut().enumerate() {
-        *x = (track[(i + 13).min(NSYM)] - track[i.saturating_sub(12)]).arg();
+        *x = (track[(i + 13).min(sym.len())] - track[i.saturating_sub(12)]).arg();
     }
-    unwrap(&mut phase);
-    for a in &mut phase {
+    unwrap(phase);
+    for a in phase.iter_mut() {
         *a *= 0.25;
     }
-    let mut bits = String::with_capacity(382);
+    let mut bits = String::with_capacity(2 * (sym.len() - 16));
     bits.push_str(RAW_UW);
     let mut prev = 0;
     let mut near = 0;
-    for i in 16..NSYM {
+    for i in 16..sym.len() {
         let a = (sym[i] * C::from_polar(1., -phase[i])).arg();
         let q = (a / FRAC_PI_2).round() as i32;
         if (a - q as f32 * FRAC_PI_2).abs() < 22f32.to_radians() {
@@ -347,13 +410,8 @@ fn decode(
         }
         prev = q;
     }
-    let confidence = (100. * near as f32 / (NSYM - 16) as f32).round() as u8;
-    Some((
-        start,
-        offset + (residual + slope(&phase)) * BAUD / TAU,
-        bits,
-        confidence,
-    ))
+    let confidence = (100. * near as f32 / (sym.len() - 16) as f32).round() as u8;
+    Some((slope(phase), bits, confidence))
 }
 
 fn coherent_power(x: &[C]) -> f32 {
@@ -382,6 +440,307 @@ fn slope(x: &[f32]) -> f32 {
     a / b
 }
 
+/// Simplex bursts share a long unmodulated carrier before the UW. IRA
+/// returns only its checked 96-bit system header after the 24-bit UW.
+/// IMS has 16 BPSK symbols of message sync and a variable number of blocks.
+/// Return received RAW bits including the UW, with the same timestamp and
+/// dibit convention as demod(). The message parser checks the declared length.
+pub fn demod_messages(iq: &[u8], rate: u32, center: u64) -> Vec<Burst> {
+    if !(1_000_000..=20_000_000).contains(&rate)
+        || center.saturating_add(u64::from(rate) / 2) < MSG_LOW
+        || center.saturating_sub(u64::from(rate) / 2) > MSG_HIGH
+        || iq.len() / 2 < rate as usize / 100
+    {
+        return Vec::new();
+    }
+    let mut planner = FftPlanner::new();
+    let peaks = message_carriers(iq, rate as usize, center, &mut planner);
+    if peaks.is_empty() {
+        return Vec::new();
+    }
+    let sync_fft = planner.plan_fft_forward(128);
+    let mut scratch = vec![C::default(); sync_fft.get_inplace_scratch_len()];
+    let pulse = rrc(SPS);
+    let mut out: Vec<Burst> = Vec::new();
+    for (ms, offset) in peaks {
+        let start = ((ms.saturating_sub(3) as u64 * u64::from(rate)) / 1000) as usize;
+        let stop = (start + rate as usize * 27 / 1000).min(iq.len() / 2);
+        let x = message_channel(&iq[2 * start..2 * stop], rate as usize, offset);
+        let Some((pos, delta, bits, confidence)) =
+            ring::decode(&x, &pulse, sync_fft.as_ref(), &mut scratch)
+                .or_else(|| message_symbols(&x, &pulse, sync_fft.as_ref(), &mut scratch))
+        else {
+            continue;
+        };
+        let hz = (center as f64 + offset + delta as f64).round() as u64;
+        if !(MSG_LOW..=MSG_HIGH).contains(&hz) {
+            continue;
+        }
+        let time = start as f64 / rate as f64
+            + (pos as f64 + 16. * SPS as f64 + 0.5) / CHANNEL_RATE as f64;
+        let burst = Burst {
+            time,
+            hz,
+            confidence,
+            bits,
+        };
+        if let Some(other) = out
+            .iter_mut()
+            .rev()
+            .take_while(|p| time - p.time < 0.010)
+            .find(|p| (time - p.time).abs() < 0.00028 && hz.abs_diff(p.hz) < 1800)
+        {
+            if confidence > other.confidence {
+                *other = burst;
+            }
+        } else {
+            out.push(burst);
+        }
+    }
+    out.sort_unstable_by(|a, b| a.time.total_cmp(&b.time));
+    out
+}
+
+/// One millisecond Hann spectra resolve the long carrier to about 1 kHz.
+/// Compare each peak to its own frequency's floor and require support in
+/// a neighboring time slice to reject isolated impulses.
+fn message_carriers(
+    iq: &[u8],
+    rate: usize,
+    center: u64,
+    planner: &mut FftPlanner<f32>,
+) -> Vec<(usize, f64)> {
+    let n = rate / 1000;
+    let bin_hz = rate as f64 / n as f64;
+    let half = (n as i32) / 2;
+    let low = (((MSG_LOW as f64 - center as f64) / bin_hz).floor() as i32 - 2).max(-half);
+    let high = (((MSG_HIGH as f64 - center as f64) / bin_hz).ceil() as i32 + 2).min(half - 1);
+    if high - low < 2 {
+        return Vec::new();
+    }
+    let width = (high - low + 1) as usize;
+    let rows = (iq.len() / 2) as u64 * 1000 / rate as u64;
+    let rows = rows as usize;
+    let plan = planner.plan_fft_forward(n);
+    let mut scratch = vec![C::default(); plan.get_inplace_scratch_len()];
+    let mut buf = vec![C::default(); n];
+    let window: Vec<f32> = (0..n)
+        .map(|k| 0.5 - 0.5 * (TAU * k as f32 / (n - 1) as f32).cos())
+        .collect();
+    let mut pwr = vec![0f32; rows * width];
+    for (ms, row) in pwr.chunks_exact_mut(width).enumerate() {
+        let first = 2 * ((ms as u64 * rate as u64) / 1000) as usize;
+        for ((v, s), w) in buf
+            .iter_mut()
+            .zip(iq[first..first + 2 * n].as_chunks::<2>().0)
+            .zip(&window)
+        {
+            *v = sample(s) * *w;
+        }
+        plan.process_with_scratch(&mut buf, &mut scratch);
+        for (v, k) in row.iter_mut().zip(low..=high) {
+            *v = buf[k.rem_euclid(n as i32) as usize].norm_sqr();
+        }
+    }
+    let mut floor = vec![0f32; width];
+    let mut work = vec![0f32; rows];
+    for (j, m) in floor.iter_mut().enumerate() {
+        for (slot, row) in work.iter_mut().zip(pwr.chunks_exact(width)) {
+            *slot = row[j];
+        }
+        *m = median(&mut work).max(1e-8);
+    }
+    let mut peaks = Vec::new();
+    for ms in 0..rows.saturating_sub(4) {
+        let base = ms * width;
+        for (j, &baseline) in floor.iter().enumerate().take(width - 1).skip(1) {
+            let i = base + j;
+            let p = pwr[i];
+            if p < 16. * baseline || p <= pwr[i - 1] || p < pwr[i + 1] {
+                continue;
+            }
+            let before = if ms == 0 { 0. } else { pwr[i - width] };
+            let after = pwr[i + width];
+            if before >= p || after > p || before.max(after) < 4. * baseline {
+                continue;
+            }
+            // Suppress persistent narrow interference and repeated tones in payload.
+            if ms >= 4 && pwr[i - 4 * width] > p * 0.25 {
+                continue;
+            }
+            let (left, right) = (pwr[i - 1].sqrt(), pwr[i + 1].sqrt());
+            let fractional = 2. * (right - left) / (left + 2. * p.sqrt() + right);
+            peaks.push((ms, (low as f64 + j as f64 + fractional as f64) * bin_hz));
+        }
+    }
+    peaks
+}
+
+/// Translate only a candidate window and integrate into 200 ksps bins.
+/// Fractional boundaries keep the timing correct at rates such as 2.048 MS/s.
+fn message_channel(iq: &[u8], rate: usize, offset: f64) -> Vec<C> {
+    let pairs = iq.as_chunks::<2>().0;
+    let count = (pairs.len() as u64 * CHANNEL_RATE as u64 / rate as u64) as usize;
+    let mut out = Vec::with_capacity(count);
+    let step = C::from_polar(1., (-std::f64::consts::TAU * offset / rate as f64) as f32);
+    let mut rotor = C::new(1., 0.);
+    let mut prev = 0;
+    for j in 1..=count {
+        let next = (j as u64 * rate as u64 / CHANNEL_RATE as u64) as usize;
+        let mut acc = C::default();
+        for pair in &pairs[prev..next] {
+            acc += sample(pair) * rotor;
+            rotor *= step;
+        }
+        if j % 128 == 0 {
+            rotor /= rotor.norm();
+        }
+        out.push(acc / (next - prev) as f32);
+        prev = next;
+    }
+    out
+}
+
+struct SimplexLock {
+    start: usize,
+    offset: f32,
+    residual: f32,
+    mixed: Vec<C>,
+    coherence: f32,
+    uw_coherence: f32,
+}
+
+/// Align the last 16 carrier symbols and the downlink UW. IMS also has
+/// a known synchronization field, whereas IRA starts its header immediately.
+fn simplex_lock<const N: usize>(
+    x: &[C],
+    pulse: &[f32],
+    sync_fft: &dyn Fft<f32>,
+    scratch: &mut [C],
+    pat: &[f32; N],
+    min_symbols: usize,
+) -> Option<SimplexLock> {
+    let margin = pulse.len() / 2;
+    let end = (x.len().checked_sub(margin + (min_symbols - 1) * SPS)?).min(1240);
+    if end <= margin {
+        return None;
+    }
+    let ys: Vec<C> = (margin..end + (N - 1) * SPS)
+        .step_by(2)
+        .map(|j| matched(x, pulse, j))
+        .collect();
+    let mut freq = [C::default(); 128];
+    let (mut strongest, mut pos, mut bin) = (0f32, 0usize, 0i32);
+    for i in 0..ys.len() - (N - 1) * (SPS / 2) {
+        freq[N..].fill(C::default());
+        for j in 0..N {
+            freq[j] = ys[i + j * SPS / 2] * pat[j];
+        }
+        sync_fft.process_with_scratch(&mut freq, scratch);
+        for k in -6i32..=6 {
+            let score = freq[k.rem_euclid(128) as usize].norm_sqr();
+            if score > strongest {
+                strongest = score;
+                pos = margin + 2 * i;
+                bin = k;
+            }
+        }
+    }
+    if strongest <= 0. {
+        return None;
+    }
+    let offset = bin as f32 * BAUD / 128.;
+    let mixed = downmix(x, offset);
+    let mut pilot = [C::default(); N];
+    let (mut start, mut best) = (pos, 0.);
+    for k in pos.saturating_sub(4).max(margin)..=(pos + 4).min(end - 1) {
+        let mut p = [C::default(); N];
+        for j in 0..N {
+            p[j] = matched(&mixed, pulse, k + j * SPS) * pat[j];
+        }
+        let score = coherent_power(&p);
+        if score > best {
+            best = score;
+            start = k;
+            pilot = p;
+        }
+    }
+    let uw_coherence = coherent_power(&pilot[16..28]);
+    if best < 0.60 * 0.60 || uw_coherence < 0.57 * 0.57 {
+        return None;
+    }
+    let lag: C = pilot[10..]
+        .iter()
+        .zip(&pilot)
+        .map(|(a, b)| *a * b.conj())
+        .sum();
+    let residual = lag.arg() / 10.;
+    Some(SimplexLock {
+        start,
+        offset,
+        residual,
+        mixed,
+        coherence: best,
+        uw_coherence,
+    })
+}
+
+fn message_symbols(
+    x: &[C],
+    pulse: &[f32],
+    sync_fft: &dyn Fft<f32>,
+    scratch: &mut [C],
+) -> Option<(usize, f32, String, u8)> {
+    let mut pat = [1f32; MSG_HEADER];
+    pat[..28].copy_from_slice(&PREAMBLE);
+    for (j, pair) in MSG_SYNC.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+        pat[28 + j] = pat[27 + j] * if pair[0] == b'1' { -1. } else { 1. };
+    }
+    let SimplexLock {
+        start,
+        offset,
+        residual,
+        mixed,
+        ..
+    } = simplex_lock(x, pulse, sync_fft, scratch, &pat, MSG_HEADER + 2 * 32)?;
+    let margin = pulse.len() / 2;
+    let available = 1 + (x.len() - 1 - start - margin) / SPS;
+    let blocks = ((available - MSG_HEADER) / 32).min(15);
+    let mut sym = Vec::with_capacity(MSG_MAX);
+    for j in 0..MSG_HEADER + blocks * 32 {
+        let value =
+            matched(&mixed, pulse, start + j * SPS) * C::from_polar(1., -residual * j as f32);
+        sym.push(value);
+    }
+    // A shorter message can leave a low-energy tail before the next slot.
+    // Keep at least two blocks and let the parser verify the declared length.
+    let mut power: Vec<f32> = sym[..MSG_HEADER].iter().map(|z| z.norm_sqr()).collect();
+    let cap = median(&mut power);
+    for k in 2..blocks {
+        let i = MSG_HEADER + k * 32;
+        if sym[i..i + 32].iter().map(|v| v.norm_sqr()).sum::<f32>() < 32. * cap * 0.18 {
+            sym.truncate(i);
+            break;
+        }
+    }
+    let (correction, bits, confidence) = decisions(&sym, cap)?;
+    if bits[24..56]
+        .bytes()
+        .zip(MSG_SYNC.bytes())
+        .filter(|(a, b)| a != b)
+        .count()
+        > 1
+    {
+        return None;
+    }
+    Some((
+        start,
+        offset + (residual + correction) * BAUD / TAU,
+        bits,
+        confidence,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -392,6 +751,14 @@ mod tests {
         assert_eq!(NSYM - PREAMBLE.len(), 179);
         assert_eq!(RAW_UW.len() + 2 * (NSYM - PREAMBLE.len()), 382);
         assert_eq!(RAW_UW.len(), 2 * (PREAMBLE.len() - 16));
+    }
+
+    #[test]
+    fn message_block_lengths_and_overlap() {
+        assert_eq!(RAW_UW.len() + MSG_SYNC.len() + 2 * 64, 184);
+        assert_eq!(2 * (MSG_MAX - 16), 1016);
+        let half_overlap_symbols = MESSAGE_OVERLAP_MS / 2 * BAUD as usize / 1000;
+        assert!(half_overlap_symbols >= MSG_MAX - 16 + 6);
     }
 
     #[test]
@@ -406,7 +773,10 @@ mod tests {
     #[test]
     fn rejects_empty_input_and_invalid_rates() {
         for rate in [0, 999_999, 4_000_000, 20_000_001] {
-            assert!(demod(&[], rate, 1_624_000_000).is_empty());
+            for enabled in [true, false] {
+                assert!(demod(&[], rate, 1_624_000_000, enabled, None).is_empty());
+            }
+            assert!(demod_messages(&[], rate, 1_625_500_000).is_empty());
         }
     }
 }

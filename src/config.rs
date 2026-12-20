@@ -9,6 +9,14 @@ fn envpath(key: &str) -> PathBuf {
 pub fn root() -> PathBuf {
     envpath("LOCALAPPDATA").join("IridiumVoiceDecoder")
 }
+fn settings_path() -> PathBuf {
+    let file = if env!("CARGO_PKG_VERSION_PRE").is_empty() {
+        "settings.json"
+    } else {
+        "settings-dev.json"
+    };
+    root().join(file)
+}
 fn directory() -> PathBuf {
     let places = [
         envpath("ProgramFiles").join("SatDump"),
@@ -38,6 +46,7 @@ pub struct Settings {
     pub output: String,
     pub minutes: u32,
     pub packets: bool,
+    pub messages: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -53,6 +62,7 @@ impl Default for Settings {
             bias: false,
             minutes: 60,
             packets: true,
+            messages: false,
             drivers: directory().display().to_string(),
             codec: envpath("LOCALAPPDATA")
                 .join("OnAir/codecs/onair-codec-iridium.dll")
@@ -67,7 +77,8 @@ impl Default for Settings {
 }
 impl Settings {
     pub fn load() -> Self {
-        let mut s: Self = std::fs::read(root().join("settings.json"))
+        let mut s: Self = std::fs::read(settings_path())
+            .or_else(|_| std::fs::read(root().join("settings.json")))
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
@@ -88,13 +99,13 @@ impl Settings {
     }
     pub fn save(&self) -> Result<(), String> {
         std::fs::create_dir_all(root()).map_err(|e| e.to_string())?;
-        let temp = root().join("settings.tmp");
+        let temp = settings_path().with_extension("tmp");
         std::fs::write(
             &temp,
             serde_json::to_vec_pretty(&self).map_err(|e| e.to_string())?,
         )
         .map_err(|e| e.to_string())?;
-        std::fs::rename(temp, root().join("settings.json")).map_err(|e| e.to_string())
+        std::fs::rename(temp, settings_path()).map_err(|e| e.to_string())
     }
     pub fn rates(&self) -> &'static [u32] {
         match self.driver {
@@ -219,6 +230,19 @@ fn timestamp() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn legacy_settings_keep_tuning_and_require_opt_in_for_data() {
+        let cfg: Settings = serde_json::from_str(
+            r#"{"freq":1621.0,"rate":12000000,"bandwidth":10000000,"packets":true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (cfg.freq, cfg.rate, cfg.bandwidth),
+            (1621., 12_000_000, 10_000_000)
+        );
+        assert!(cfg.packets);
+        assert!(!cfg.messages);
+    }
     #[test]
     fn supported_widths_and_tuning() {
         let mut s = Settings::default();
