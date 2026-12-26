@@ -1,18 +1,10 @@
-<div align="center">
+# Iridium Voice Decoder
 
-# Iridium voice decoder
+Настольное приложение для анализа сигналов Iridium с помощью программно-определяемого радиоприёмника (SDR). Программа отображает спектр и его изменение во времени, обрабатывает данные локально и сохраняет аудио в формате WAV.
 
-**SDR • Спектр и водопад • Голос в WAV • SMS и SBD • ACARS • PPP/IP • Карта IRA**
+**Платформа** — Windows x64. **Язык разработки** — Rust. Проект предназначен для работы с собственными данными и сеансами связи, на анализ которых получено разрешение.
 
-[![Windows x64](https://img.shields.io/badge/Windows-x64-1375a8?style=flat-square)](https://github.com/mikhail1985kryukov2-tech/Iridium-voice-decoder/releases/latest)
-![Rust](https://img.shields.io/badge/Rust-native-ec9b63?style=flat-square)
-[![MIT](https://img.shields.io/badge/License-MIT-28bca5?style=flat-square)](LICENSE)
-
-[Скачать для Windows](https://github.com/mikhail1985kryukov2-tech/Iridium-voice-decoder/releases/latest) · [Настройка приёмника](#setup) · [Профили](#presets) · [Сборка](#build)
-
-</div>
-
-**Iridium voice decoder** принимает сигнал с подключённого SDR, выделяет кадры классического голосового канала Iridium VOC и сохраняет звук в WAV. В режиме **Текст и данные** программа распознаёт служебные кадры, собирает открытые сообщения и создаёт файл для Wireshark. Всё работает локально на Windows.
+[Выпуски для Windows](https://github.com/mikhail1985kryukov2-tech/Iridium-voice-decoder/releases) · [Первый запуск](#setup) · [Профили](#presets) · [Сборка](#build) · [Лицензия MIT](LICENSE) · [Лицензии на данные](DATA-LICENSES.txt)
 
 ![Компактный интерфейс 0.1.5 и список профилей HackRF](docs/profiles-015.png)
 
