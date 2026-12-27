@@ -8,6 +8,7 @@ use eframe::egui::{self, *};
 mod overlay;
 mod panel;
 mod protocols;
+pub(crate) mod studio;
 use std::{
     os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
@@ -110,8 +111,14 @@ fn open_wireshark(path: &Path) -> Result<(), String> {
 }
 
 fn packets_dialog() -> Option<PathBuf> {
+    file_dialog("Iridium · WAV, RDV и PCAP\0*.wav;*.rdv;*.pcap\0")
+}
+fn wav_dialog() -> Option<PathBuf> {
+    file_dialog("WAV · моно 8 кГц\0*.wav\0")
+}
+fn file_dialog(mask: &str) -> Option<PathBuf> {
     let mut path = vec![0u16; 32768];
-    let filter = wide("Iridium · голос RDV и данные PCAP (*.rdv, *.pcap)\0*.rdv;*.pcap\0");
+    let filter = wide(mask);
     let mut f: OPENFILENAMEW = unsafe { std::mem::zeroed() };
     f.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
     f.lpstrFilter = filter.as_ptr();
@@ -150,8 +157,8 @@ pub fn open(
     let opt = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_title("Iridium voice decoder")
-            .with_inner_size([688., 396.])
-            .with_min_inner_size([560., 324.])
+            .with_inner_size([810., 498.])
+            .with_min_inner_size([618., 350.])
             .with_icon(icon()),
         ..Default::default()
     };
@@ -506,6 +513,7 @@ enum Pane {
     Data,
     Marks,
     Protocols,
+    Studio,
 }
 struct Desk {
     cfg: Settings,
@@ -525,6 +533,9 @@ struct Desk {
     pane: Pane,
     inbox: crate::messages::Shared,
     close: bool,
+    studio: studio::Studio,
+    stats_tab: bool,
+    telemetry: Option<std::sync::Arc<engine::Meter>>,
     playing: Option<Instant>,
     preview: Option<PathBuf>,
     shot: bool,
@@ -553,6 +564,9 @@ impl Desk {
             pane: Pane::Spectrum,
             inbox: Default::default(),
             close: false,
+            studio: Default::default(),
+            stats_tab: false,
+            telemetry: None,
             playing: None,
             preview,
             shot: false,
@@ -563,14 +577,22 @@ impl Desk {
         }
     }
     fn import_file(&mut self, f: PathBuf) {
-        if f.extension()
+        if f.extension().is_some_and(|s| s.eq_ignore_ascii_case("wav")) {
+            self.pane = Pane::Studio;
+            self.stats_tab = false;
+            self.playing = None;
+            play(None);
+            self.error.clear();
+            self.studio.open(f);
+        } else if f
+            .extension()
             .is_some_and(|s| s.eq_ignore_ascii_case("pcap"))
         {
             self.begin(Source::Pcap(f, false));
         } else if f.extension().is_some_and(|s| s.eq_ignore_ascii_case("rdv")) {
             self.begin(Source::Replay(f));
         } else {
-            self.error = "Выберите .rdv или bursts.pcap".into();
+            self.error = "Выберите WAV, RDV или bursts.pcap".into();
         }
     }
 
@@ -578,6 +600,7 @@ impl Desk {
         if self.job.is_some() {
             return;
         }
+        self.studio.stop();
         self.protocols = Default::default();
         self.sbd_source = if let Source::Pcap(file, _) = &source {
             Some(file.clone())
@@ -599,6 +622,7 @@ impl Desk {
         self.chart = next;
         let job = engine::start(cfg, source);
         self.inbox = job.meter.inbox.clone();
+        self.telemetry = Some(job.meter.clone());
         if self.replay {
             self.pane = if self.sbd_source.is_some() {
                 Pane::Protocols
@@ -951,6 +975,7 @@ impl Desk {
             self.playing = None;
         }
         if let Some((path, duration)) = audio {
+            self.studio.stop();
             if play(Some(&path)) {
                 self.playing = Some(Instant::now() + Duration::from_secs_f64(duration));
             } else {
@@ -1179,7 +1204,21 @@ impl Desk {
         }
         self.tabs(ui, row(37. + tune, 27.));
         let plot = Rect::from_min_max(area.min + vec2(0., 65. + tune), area.max - vec2(0., 33.));
-        if self.pane == Pane::Protocols {
+        if self.pane == Pane::Studio {
+            ui.scope_builder(UiBuilder::new().max_rect(plot.shrink2(vec2(4.,4.))), |ui| {
+                ui.horizontal(|ui|{
+                    ui.selectable_value(&mut self.stats_tab,false,"Аудио A/B");
+                    ui.selectable_value(&mut self.stats_tab,true,"Диагностика");
+                });
+                ScrollArea::vertical().id_salt(self.stats_tab).show(ui,|ui|{
+                    if self.stats_tab {
+                        if let Some(m)=&self.telemetry {m.diagnostics.ui(ui);} else {ui.label("Начните приём или обработку файла RDV для сбора статистики.");}
+                    } else {
+                        self.studio.show(ui,self.output.as_ref().and_then(Output::file));
+                    }
+                });
+            });
+        } else if self.pane == Pane::Protocols {
             let network = (self.job.is_some() || self.output.is_some())
                 .then(|| self.folder().map(|dir| dir.join("network.pcap")))
                 .flatten();
@@ -1253,6 +1292,7 @@ impl Desk {
 impl eframe::App for Desk {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         self.poll(ctx);
+        self.studio.tick(ctx);
         if ctx.input(|i| i.viewport().close_requested()) {
             if let Some(job) = self.job.as_ref() {
                 self.close = true;
@@ -1281,6 +1321,7 @@ impl eframe::App for Desk {
     }
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
         play(None);
+        self.studio.finish();
         if let Some(j) = self.job.take() {
             j.meter.stop.store(true, Ordering::Release);
             let _ = j.task.join();
