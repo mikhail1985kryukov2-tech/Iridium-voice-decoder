@@ -90,7 +90,8 @@ impl Spectrum {
             self.fft
                 .process_with_scratch(&mut self.buf, &mut self.scratch);
             let (lo, hi) = self.buf.split_at(display_bin(0));
-            for (dst, src) in self.peak.chunks_exact_mut(N / 2).zip([hi, lo]) {
+            let (left, right) = self.peak.split_at_mut(N / 2);
+            for (dst, src) in [(left, hi), (right, lo)] {
                 for (p, c) in dst.iter_mut().zip(src) {
                     *p = p.max(c.norm_sqr());
                 }
