@@ -23,6 +23,7 @@ use std::{
 
 #[derive(Default)]
 pub struct Meter {
+    pub diagnostics: crate::diagnostics::Diagnostics,
     pub directory: std::sync::OnceLock<PathBuf>,
     pub inbox: messages::Shared,
     pub marks: markers::Shared,
@@ -96,7 +97,15 @@ pub fn start(cfg: Settings, source: Source) -> Session {
     let meter = Arc::new(Meter::default());
     let m = meter.clone();
     let (tx, spectrum) = sync_channel(32);
-    let task = thread::spawn(move || run(cfg, source, m, tx));
+    let task = thread::spawn(move || {
+        let result = run(cfg, source, m.clone(), tx);
+        m.diagnostics.finish(
+            m.directory.get().map(PathBuf::as_path),
+            result.is_err(),
+            result.as_ref().is_ok_and(|o| o.warning.is_some()),
+        );
+        result
+    });
     Session {
         meter,
         spectrum,
@@ -316,7 +325,7 @@ fn capture(
         None
     };
     let (tx, rx) = sync_channel::<Vec<u8>>(128);
-    let (jobs, worker) = sync_channel::<(u64, Vec<u8>)>(6);
+    let (jobs, worker) = sync_channel::<(u64, Vec<u8>, Instant)>(6);
     let rate = hw.rate;
     let freq = hw.freq;
     let [low, high] = capture_band(freq, hw.bandwidth);
@@ -337,10 +346,13 @@ fn capture(
         let mut accepted = Recent::default();
         let mut marks = markers::Batch::default();
         let mut pulses = text_enabled.then(|| demod::pulse::Detector::new(rate, freq, low, high));
+        let mut workspace = demod::Workspace::default();
         // One final iteration flushes detections held back for the next block.
         for block in worker.into_iter().map(Some).chain(std::iter::once(None)) {
+            let started = Instant::now();
+            let queued = block.as_ref().map(|(_, _, instant)| *instant);
             let mut list = std::mem::take(&mut tail);
-            if let Some((start, buf)) = block {
+            if let Some((start, buf, _)) = block {
                 let origin = start as f64 / rate as f64;
                 last_time = origin + buf.len() as f64 / (2. * rate as f64);
                 let long = if simplex {
@@ -348,7 +360,7 @@ fn capture(
                 } else {
                     Vec::new()
                 };
-                let short = demod::demod(&buf, rate, freq, text_enabled, pulses.as_mut());
+                let short = workspace.demod(&buf, rate, freq, text_enabled, pulses.as_mut());
                 if let (Some(p), Some(rec)) = (pulses.as_mut(), log.as_mut()) {
                     p.refine(&buf, rate, freq, origin);
                     for (t, hz, evidence) in p.events.drain(..) {
@@ -415,6 +427,11 @@ fn capture(
             if let Some(inbox) = messages.as_mut() {
                 inbox.publish(last_time);
             }
+            if let Some(sent) = queued {
+                count
+                    .diagnostics
+                    .block(started.duration_since(sent), started.elapsed());
+            }
         }
         if let Some(inbox) = messages.as_mut() {
             inbox.publish(f64::INFINITY);
@@ -457,7 +474,7 @@ fn capture(
             if let Err(
                 std::sync::mpsc::TrySendError::Full(data)
                 | std::sync::mpsc::TrySendError::Disconnected(data),
-            ) = jobs.try_send((base, std::mem::replace(&mut buf, next)))
+            ) = jobs.try_send((base, std::mem::replace(&mut buf, next), Instant::now()))
             {
                 pending = Some(data);
                 base += rate as u64;
@@ -485,7 +502,7 @@ fn capture(
         let _ = jobs.send(block);
     }
     if buf.len() >= overlap {
-        let _ = jobs.send((base, buf));
+        let _ = jobs.send((base, buf, Instant::now()));
     }
     drop(jobs);
     let frames = decode

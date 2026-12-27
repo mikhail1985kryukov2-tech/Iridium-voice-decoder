@@ -53,9 +53,29 @@ fn median(x: &mut [f32]) -> f32 {
     *x.select_nth_unstable_by(mid, f32::total_cmp).1
 }
 
+/// One instance per capture. No signal history is carried across blocks.
+pub struct Workspace {
+    planner: FftPlanner<f32>,
+    wide: Vec<C>,
+    narrow: Vec<C>,
+    scratch: Vec<C>,
+    pulse: Vec<f32>,
+}
+
+impl Default for Workspace {
+    fn default() -> Self {
+        Self {
+            planner: FftPlanner::new(), wide: Vec::new(), narrow: vec![C::default(); 2800],
+            scratch: Vec::new(), pulse: rrc(SPS),
+        }
+    }
+}
+
+impl Workspace {
 /// 40 ms windows or longer work best. Caller normally provides one second
 /// with overlap and deduplicates bursts crossing block boundaries by time.
 pub fn demod(
+    &mut self,
     iq: &[u8],
     rate: u32,
     center: u64,
@@ -65,8 +85,8 @@ pub fn demod(
     if !(1_000_000..=20_000_000).contains(&rate) || iq.len() / 2 < rate as usize / 50 {
         return Vec::new();
     }
-    let mut planner = FftPlanner::new();
-    let events = detect(iq, rate as usize, &mut planner, data, pulses);
+    let planner = &mut self.planner;
+    let events = detect(iq, rate as usize, planner, data, pulses);
     if events.is_empty() {
         return Vec::new();
     }
@@ -84,10 +104,9 @@ pub fn demod(
         .map(|plan| plan.get_inplace_scratch_len())
         .max()
         .unwrap_or(0);
-    let mut scratch = vec![C::default(); scratch_len];
-    let mut wide = vec![C::default(); n];
-    let mut narrow = vec![C::default(); 2800];
-    let pulse = rrc(SPS);
+    self.scratch.resize(scratch_len, C::default());
+    self.wide.resize(n, C::default());
+    let (wide,narrow,scratch) = (&mut self.wide, &mut self.narrow, &mut self.scratch);
     let mut result = Vec::new();
     let mut previous = None;
     for (ms, offset) in events {
@@ -104,7 +123,7 @@ pub fn demod(
             {
                 *dst = sample(src);
             }
-            fft.process_with_scratch(&mut wide, &mut scratch);
+            fft.process_with_scratch(wide, scratch);
             previous = Some(start);
         }
         let bin = (offset * n as f64 / rate as f64).round() as isize;
@@ -116,13 +135,13 @@ pub fn demod(
             };
             *dst = wide[(bin + k).rem_euclid(n as isize) as usize] / n as f32;
         }
-        ifft.process_with_scratch(&mut narrow, &mut scratch);
+        ifft.process_with_scratch(narrow, scratch);
         if let Some((pos, delta, bits, confidence)) = decode(
-            &narrow,
-            &pulse,
+            narrow,
+            &self.pulse,
             centroid_fft.as_ref(),
             sync_fft.as_ref(),
-            &mut scratch,
+            scratch,
         ) {
             let base_time = start as f64 / rate as f64;
             let first_sym = base_time + pos as f64 / CHANNEL_RATE as f64;
@@ -143,6 +162,7 @@ pub fn demod(
     result
 }
 
+}
 fn fft_width(rate: usize) -> usize {
     ((rate as f64 * 0.000012).round() as usize) * 4
 }
@@ -161,7 +181,7 @@ fn detect(
     let cols = n / 2;
     let plan = planner.plan_fft_forward(n);
     let mut scratch = vec![C::default(); plan.get_inplace_scratch_len()];
-    let mut v = vec![C::default(); n];
+    let mut v = vec![C::default(); n * 10];
     let mut energy = vec![0f32; n];
     let mut levels = vec![vec![0f32; rows]; cols];
     let win: Vec<f32> = (0..n)
@@ -169,18 +189,21 @@ fn detect(
         .collect();
     for m in 0..rows {
         energy.fill(0.);
-        for j in 0..10 {
+        for (j, window) in v.chunks_exact_mut(n).enumerate() {
             let start = 2 * (((10 * m + j) as u64 * rate as u64) / 10_000) as usize;
             let samples = iq[start..start + 2 * n].as_chunks::<2>().0.iter();
-            for ((x, y), w) in v.iter_mut().zip(samples).zip(&win) {
+            for ((x, y), w) in window.iter_mut().zip(samples).zip(&win) {
                 *x = sample(y) * *w;
             }
-            plan.process_with_scratch(&mut v, &mut scratch);
+        }
+        // RustFFT accepts a batch of independent, equal-length transforms.
+        plan.process_with_scratch(&mut v, &mut scratch);
+        for spectrum in v.chunks_exact(n) {
             // The overlap is analysed as the beginning of the next second.
             if let Some(p) = pulses.as_deref_mut().filter(|_| m < 1000) {
-                p.observe(&v);
+                p.observe(spectrum);
             }
-            for (e, x) in energy.iter_mut().zip(&v) {
+            for (e, x) in energy.iter_mut().zip(spectrum) {
                 *e += x.norm_sqr();
             }
         }
@@ -775,7 +798,7 @@ mod tests {
     fn rejects_empty_input_and_invalid_rates() {
         for rate in [0, 999_999, 4_000_000, 20_000_001] {
             for enabled in [true, false] {
-                assert!(demod(&[], rate, 1_624_000_000, enabled, None).is_empty());
+                assert!(Workspace::default().demod(&[], rate, 1_624_000_000, enabled, None).is_empty());
             }
             assert!(demod_messages(&[], rate, 1_625_500_000).is_empty());
         }

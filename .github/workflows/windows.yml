@@ -7,14 +7,42 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - run: |
-          rustup update stable --no-self-update
+          rustup default stable
+          rustc -V
           cargo metadata --format-version 1 > $null
-          git diff Cargo.lock
+          if ($LASTEXITCODE) { exit 1 }
+          cargo fmt
       - uses: actions/upload-artifact@v4
         with:
-          name: lock
-          path: Cargo.lock
+          name: formatted
+          path: |
+            Cargo.lock
+            src/**/*.rs
+      - uses: actions/cache@v4
+        with:
+          path: target/release
+          key: windows-020-${{ hashFiles('Cargo.lock') }}
+          restore-keys: windows-020-
       - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      - run: Copy-Item target/release/iridium-voice-decoder.exe 'Iridium voice decoder.exe'
+      - uses: actions/checkout@v4
+        with:
+          ref: c41ca49f9eec9f7eb64a9831cb22447b365010d6
+          path: baseline
+          persist-credentials: false
+      - run: python bench/compare.py --baseline baseline --candidate . --output benchmark.json
+        env:
+          RDV_BENCH_TARGET: ${{ github.workspace }}/target
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Windows-x64
+          path: |
+            benchmark.json
+            Iridium voice decoder.exe
