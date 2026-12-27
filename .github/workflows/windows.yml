@@ -1,52 +1,36 @@
 name: Windows x64
 on:
   push:
-    branches: [release/0.2.0]
+    branches: [main, release/0.2.0]
+  pull_request:
+    branches: [main]
 permissions:
   contents: read
 jobs:
   build:
-    permissions:
-      contents: write
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
-          persist-credentials: true
+          persist-credentials: false
       - run: |
           rustup default stable
           rustc -V
-          cargo metadata --format-version 1 > $null
-          if ($LASTEXITCODE) { exit 1 }
-          cargo fmt
-          if ($LASTEXITCODE) { exit 1 }
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -- Cargo.lock src
-          git diff --cached --quiet
-          if ($LASTEXITCODE -eq 1) {
-            git commit -m "Pin resolved dependencies and apply rustfmt"
-            if ($LASTEXITCODE) { exit 1 }
-            git push origin HEAD:refs/heads/release/0.2.0
-            if ($LASTEXITCODE) { exit 1 }
-          }
-      - uses: actions/upload-artifact@v4
-        with:
-          name: formatted
-          path: |
-            Cargo.lock
-            src/**/*.rs
-      - uses: actions/cache@v4
+          cargo fmt --check
+      - uses: actions/cache@v5
         with:
           path: target/release
           key: windows-020-${{ hashFiles('Cargo.lock') }}
           restore-keys: windows-020-
       - run: cargo test --release --locked
-      - run: cargo clippy --release --locked --all-targets --message-format short
+      - run: cargo clippy --release --locked --all-targets --message-format short -- -D warnings
       - run: cargo build --release --locked
-      - run: Copy-Item target/release/iridium-voice-decoder.exe 'Iridium voice decoder.exe'
-      - uses: actions/checkout@v4
+      - name: Smoke test the actual release executable
+        run: |
+          Copy-Item target/release/iridium-voice-decoder.exe 'Iridium voice decoder.exe'
+          python bench/smoke.py
+      - uses: actions/checkout@v6
         with:
           ref: c41ca49f9eec9f7eb64a9831cb22447b365010d6
           path: baseline
@@ -54,9 +38,29 @@ jobs:
       - run: python bench/compare.py --baseline baseline --candidate . --output benchmark.json
         env:
           RDV_BENCH_TARGET: ${{ github.workspace }}/target
-      - uses: actions/upload-artifact@v4
+      - run: python bench/package.py
+      - uses: actions/upload-artifact@v6
         with:
           name: Windows-x64
+          if-no-files-found: error
           path: |
-            benchmark.json
-            Iridium voice decoder.exe
+            dist/*
+            docs/release-0.2.0.md
+
+  publish:
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.head_commit.message == 'Release Iridium Voice Decoder 0.2.0'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: Windows-x64
+      - name: Verify the tested archive and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          (cd dist && sha256sum --check *.sha256)
+          gh release create v0.2.0 dist/*.zip dist/*.sha256 --target "$GITHUB_SHA" --title 'Iridium Voice Decoder 0.2.0 · Windows x64' --notes-file docs/release-0.2.0.md

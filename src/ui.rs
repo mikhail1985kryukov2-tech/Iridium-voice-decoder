@@ -8,7 +8,7 @@ use eframe::egui::{self, *};
 mod overlay;
 mod panel;
 mod protocols;
-mod studio;
+pub(crate) mod studio;
 use std::{
     os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
@@ -1321,6 +1321,7 @@ impl eframe::App for Desk {
     }
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
         play(None);
+        self.studio.finish();
         if let Some(j) = self.job.take() {
             j.meter.stop.store(true, Ordering::Release);
             let _ = j.task.join();

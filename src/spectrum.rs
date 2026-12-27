@@ -74,24 +74,26 @@ impl Spectrum {
             }
             let stride = next_stride(rate, &mut self.fraction);
             self.skip = 2 * (stride - N);
-            let mut dc = Complex32::default();
-            for (p, s) in self
-                .buf
-                .iter_mut()
-                .zip(self.partial.as_chunks::<2>().0.iter())
-            {
-                *p = Complex32::new(s[0] as i8 as f32, s[1] as i8 as f32);
-                dc += *p;
+            // Exact integer sums (1024 signed bytes) can be vectorized without
+            // changing the DC estimate. Fuse conversion and windowing.
+            let iq_pairs = self.partial.as_chunks::<2>().0;
+            let (mut re, mut im) = (0i32, 0i32);
+            for &[i, q] in iq_pairs {
+                re += i as i8 as i32;
+                im += q as i8 as i32;
+            }
+            let dc = Complex32::new(re as f32, im as f32) / N as f32;
+            for ((p, &[i, q]), w) in self.buf.iter_mut().zip(iq_pairs).zip(&self.window) {
+                *p = (Complex32::new(i as i8 as f32, q as i8 as f32) - dc) * *w;
             }
             self.partial.clear();
-            for (v, w) in self.buf.iter_mut().zip(self.window.iter()) {
-                *v = (*v - dc / N as f32) * *w;
-            }
             self.fft
                 .process_with_scratch(&mut self.buf, &mut self.scratch);
-            for (i, c) in self.buf.iter().enumerate() {
-                let j = display_bin(i);
-                self.peak[j] = self.peak[j].max(c.norm_sqr());
+            let (lo, hi) = self.buf.split_at(display_bin(0));
+            for (dst, src) in self.peak.chunks_exact_mut(N / 2).zip([hi, lo]) {
+                for (p, c) in dst.iter_mut().zip(src) {
+                    *p = p.max(c.norm_sqr());
+                }
             }
             self.elapsed += stride as u64 * ROWS_PER_SECOND;
             if self.elapsed >= rate as u64 {
@@ -125,6 +127,20 @@ mod tests {
         }
         let mut fraction = 0;
         assert_eq!(next_stride(1_000_000, &mut fraction), N);
+    }
+
+    #[test]
+    fn uneven_usb_chunks_match_contiguous_spectrum() {
+        let data: Vec<u8> = (0..400_123).map(|i| (i * 13 + i / 179) as u8).collect();
+        let mut a = Vec::new();
+        Spectrum::new().update(&data, 2_048_000, |row| a.push(row));
+        let mut b = Vec::new();
+        let mut s = Spectrum::new();
+        for part in data.chunks(1377) {
+            s.update(part, 2_048_000, |row| b.push(row));
+        }
+        assert_eq!(a.len(), 2);
+        assert_eq!(a, b);
     }
 
     #[test]

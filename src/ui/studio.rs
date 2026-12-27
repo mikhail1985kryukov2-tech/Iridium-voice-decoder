@@ -130,6 +130,11 @@ fn export(source: &Path, samples: &[i16], profile: Profile) -> Result<PathBuf> {
     Err("Нет свободного имени для экспорта".into())
 }
 
+pub(crate) fn process_file(path: &Path, profile: Profile) -> Result<PathBuf> {
+    let source = read(path)?;
+    export(path, &audio_fx::process(&source.samples, profile), profile)
+}
+
 enum Done {
     Open(PathBuf, Track),
     Render(Profile, Track, Duration),
@@ -173,6 +178,13 @@ pub struct Studio {
 }
 
 impl Studio {
+    pub fn finish(&mut self) {
+        self.stop();
+        if let Some(task) = self.task.take() {
+            let _ = task.join();
+        }
+    }
+
     pub fn busy(&self) -> bool {
         self.task.is_some()
     }
@@ -325,7 +337,7 @@ impl Studio {
                 }
                 if let Some((profile, track)) = &self.processed {
                     if ui
-                        .button("Сохранить B…")
+                        .button("Сохранить B")
                         .on_hover_text("Новый WAV рядом с оригиналом")
                         .clicked()
                     {
@@ -422,6 +434,27 @@ fn waveform(ui: &mut egui::Ui, track: &Track, color: Color32, progress: f32) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compare_view_paints_both_profiles_without_audio_device() {
+        let ctx = egui::Context::default();
+        let mut studio = Studio {
+            source: Some((PathBuf::from("Тест.wav"), Track::new(vec![100; 801]))),
+            processed: Some((Profile::Speech, Track::new(vec![200; 801]))),
+            ..Default::default()
+        };
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| studio.show(ui, None));
+        });
+        assert!(!output.shapes.is_empty());
+        studio.position = 400;
+        studio.select(Profile::Speech);
+        assert_eq!(studio.position, 400);
+        assert_eq!(studio.current().unwrap().samples[400], 200);
+        studio.select(Profile::Original);
+        assert_eq!(studio.position, 400);
+        assert_eq!(studio.current().unwrap().samples[400], 100);
+    }
+
     #[test]
     fn compares_full_scale_without_signed_overflow() {
         let track = Track::new(vec![i16::MIN, 0, i16::MAX]);

@@ -42,6 +42,19 @@ fn launch() -> Result<(), String> {
     let mut cfg = Settings::load();
     let mode = args.next().unwrap_or_default();
     let mode = mode.to_string_lossy();
+    if mode == "--process-wav" {
+        let path = PathBuf::from(args.next().ok_or("Укажите WAV")?);
+        let profile = match args.next().and_then(|v| v.into_string().ok()).as_deref() {
+            Some("speech") => audio_fx::Profile::Speech,
+            Some("noise") => audio_fx::Profile::Noise,
+            _ => return Err("Выберите профиль speech или noise".into()),
+        };
+        if !path.is_absolute() || args.next().is_some() {
+            return Err("Укажите полный путь к WAV и профиль".into());
+        }
+        ui::studio::process_file(&path, profile)?;
+        return Ok(());
+    }
     if matches!(
         &*mode,
         "--capture"
