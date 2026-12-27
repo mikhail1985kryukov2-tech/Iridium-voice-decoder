@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 const PRE_ROLL: usize = 4; // 40 ms to keep initial consonants
 const START: f32 = 0.48;
 const KEEP: f32 = 0.24;
-const CONFIRM: u8 = 2;
+const CONFIRM: u8 = 3;
 const RELEASE: usize = PRE_ROLL + 9;
 
 // An upsampled 8 kHz noise burst can fool a model trained at 48 kHz.
@@ -117,6 +117,9 @@ impl Default for Isolator {
 
 impl Isolator {
     fn step(&mut self, out: &mut Vec<i16>) {
+        // Zero padding at either end of a pure tone can resemble an onset.
+        // Flush the filter normally but only detect speech on real windows.
+        let full = self.ticks >= 2 && self.pending.len() == BLOCK;
         self.history.copy_within(BLOCK.., 0);
         self.history[2 * BLOCK..].fill(0.);
         for (x, v) in self.history[2 * BLOCK..]
@@ -140,7 +143,7 @@ impl Isolator {
         self.wet.copy_within(FRAME.., 0);
         let probability = self.prob;
         let score = self.model.process_frame(&mut self.wet[2 * FRAME..], &up);
-        self.prob = if score >= KEEP && voiced(&self.history) {
+        self.prob = if full && score >= KEEP && voiced(&self.history) {
             score
         } else {
             0.0

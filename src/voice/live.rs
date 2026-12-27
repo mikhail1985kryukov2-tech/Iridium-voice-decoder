@@ -573,16 +573,14 @@ mod tests {
         let mut heard = None;
         let mut audible = 0;
         let begin = Instant::now();
-        let mut input = pcm.chunks_exact(SAMPLES);
+        let mut input = pcm.as_chunks::<SAMPLES>().0.iter().copied();
         let slots = input.len();
         for i in 0..slots {
             let time = begin + Duration::from_millis(i as u64 * 90);
             series
                 .accept(frame(90 * i as u32, HZ), &mut out, |_, _| {
-                    Ok((
-                        Some(input.next().unwrap().try_into().unwrap()),
-                        [true, true],
-                    ))
+                    let chunk = input.next().unwrap();
+                    Ok((Some(chunk), [true, true]))
                 })
                 .unwrap();
             assert!(!queue.push(&out, time));

@@ -17,9 +17,7 @@ jobs:
       - run: |
           rustup default stable
           rustc -V
-          cargo fmt
-          if ($LASTEXITCODE) { exit 1 }
-          git -c core.quotepath=false diff --no-color -- src
+          cargo fmt --check
       - uses: actions/cache@v5
         with:
           path: target/release
@@ -35,7 +33,28 @@ jobs:
         shell: powershell
         run: ./bench/speech.ps1
       - run: cargo test --release --locked speech_reaches_speaker -- --ignored --nocapture
-      - if: always()
-        run: python bench/voice.py
-      - if: always()
-        run: cargo clippy --release --locked --all-targets --message-format short
+      - run: python bench/voice.py
+      - run: cargo clippy --release --locked --all-targets --message-format short -- -D warnings
+      - uses: actions/checkout@v6
+        with:
+          ref: c41ca49f9eec9f7eb64a9831cb22447b365010d6
+          path: baseline
+          persist-credentials: false
+      - run: python bench/compare.py --baseline baseline --candidate . --output benchmark.json
+        env:
+          RDV_BENCH_TARGET: ${{ github.workspace }}/target
+      - name: Assemble portable directory with tested EXE and licenses
+        run: |
+          python bench/package.py
+          if ($LASTEXITCODE) { exit 1 }
+          python -m zipfile -e dist/Iridium-voice-decoder-v0.2.1-live.1-windows-x64.zip portable
+          if ($LASTEXITCODE) { exit 1 }
+          $exe = Get-FileHash 'portable/Iridium voice decoder.exe' -Algorithm SHA256
+          if ($exe.Hash -ne (Get-FileHash 'Iridium voice decoder.exe').Hash) { throw 'Binary mismatch' }
+          "$($exe.Hash)  Iridium voice decoder.exe" | Set-Content portable/SHA256.txt -Encoding ascii
+          Write-Host "Portable EXE SHA256 $($exe.Hash)"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: Iridium-voice-decoder-v0.2.1-live.1-windows-x64
+          if-no-files-found: error
+          path: portable/

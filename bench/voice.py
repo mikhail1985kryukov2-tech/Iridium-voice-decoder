@@ -39,7 +39,10 @@ with tempfile.TemporaryDirectory() as tmp:
     clicks[18000] = -32000
     hum = [round(1800 * math.sin(2 * math.pi * 50 * i / 8000)) for i in range(32000)]
     tone = [round(900 * math.sin(2 * math.pi * 1000 * i / 8000)) for i in range(32000)]
-    for name, data in [("noise", background), ("clicks", clicks), ("hum", hum), ("tone", tone)]:
+    for name, data in [
+        ("noise", background), ("clicks", clicks), ("hum", hum), ("tone", tone),
+        ("tone_partial", tone[:-17]), ("tone_bursts", (tone[:3221] + [0] * 1200) * 7),
+    ]:
         out = process(folder, name, data)
         print(name, "input RMS", round(rms(data), 2), "output RMS", round(rms(out), 2),
               "nonzero", sum(s != 0 for s in out), flush=True)
