@@ -95,6 +95,7 @@ fn export(source: &Path, samples: &[i16], profile: Profile) -> Result<PathBuf> {
         .ok_or("Нет имени файла")?
         .to_string_lossy();
     let suffix = match profile {
+        Profile::VoiceOnly => "voice",
         Profile::Noise => "rnnoise",
         Profile::Speech => "speech",
         Profile::Original => return Err("Выберите обработку".into()),
@@ -321,7 +322,7 @@ impl Studio {
         }
         ui.add_enabled_ui(!busy, |ui| {
             ui.horizontal_wrapped(|ui| {
-                for p in [Profile::Original, Profile::Speech, Profile::Noise] {
+                for p in [Profile::Original, Profile::Speech, Profile::Noise, Profile::VoiceOnly] {
                     let selected = if self.use_fx {
                         self.processed.as_ref().map(|v| v.0) == Some(p)
                     } else {

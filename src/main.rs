@@ -46,8 +46,9 @@ fn launch() -> Result<(), String> {
         let path = PathBuf::from(args.next().ok_or("Укажите WAV")?);
         let profile = match args.next().and_then(|v| v.into_string().ok()).as_deref() {
             Some("speech") => audio_fx::Profile::Speech,
+            Some("voice") => audio_fx::Profile::VoiceOnly,
             Some("noise") => audio_fx::Profile::Noise,
-            _ => return Err("Выберите профиль speech или noise".into()),
+            _ => return Err("Выберите профиль speech, noise или voice".into()),
         };
         if !path.is_absolute() || args.next().is_some() {
             return Err("Укажите полный путь к WAV и профиль".into());

@@ -1,5 +1,7 @@
 //! Offline post-processing for the decoder's 8 kHz, mono, signed PCM.
 //! Inputs are immutable; every profile preserves the exact sample timeline.
+mod isolation;
+pub(crate) use isolation::Isolator;
 use nnnoiseless::DenoiseState;
 use std::f32::consts::PI;
 
@@ -12,6 +14,7 @@ pub enum Profile {
     Original,
     Speech,
     Noise,
+    VoiceOnly,
 }
 
 impl Profile {
@@ -19,12 +22,16 @@ impl Profile {
         match self {
             Self::Original => "Оригинал",
             Self::Speech => "Речь",
+            Self::VoiceOnly => "Только речь",
             Self::Noise => "Речь + RNNoise",
         }
     }
 }
 
 pub fn process(input: &[i16], profile: Profile) -> Vec<i16> {
+    if profile == Profile::VoiceOnly {
+        return isolation::isolate(input);
+    }
     if profile == Profile::Original {
         return input.to_vec();
     }
