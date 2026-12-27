@@ -32,6 +32,7 @@ def process(folder, name, data):
 
 with tempfile.TemporaryDirectory() as tmp:
     folder = Path(tmp)
+    issues = []
     background = noise(32_000, 2100)
     clicks = background.copy()
     clicks[8000] = 32000
@@ -40,7 +41,7 @@ with tempfile.TemporaryDirectory() as tmp:
         out = process(folder, name, data)
         print(name, "input RMS", round(rms(data), 2), "output RMS", round(rms(out), 2),
               "nonzero", sum(s != 0 for s in out), flush=True)
-        assert not any(out), "False speech on synthetic noise"
+        if any(out): issues.append(name)
 
     with wave.open("speech-fixture.wav", "rb") as r:
         assert r.getparams()[:3] == (1, 2, 8000)
@@ -58,5 +59,6 @@ with tempfile.TemporaryDirectory() as tmp:
         kept = sum(rms(inside[i:i+80]) > 25 for i in active) / max(1, len(active))
         print("speech noise peak", peak, "active frames kept", round(kept, 3),
               "speech RMS", round(rms(inside), 2), "pause RMS", round(rms(pause), 2), flush=True)
-        assert rms(inside) > 50 and kept > 0.60, "Speech gate too aggressive"
-        assert not any(pause), "Background leaked into quiet sections"
+        if rms(inside) <= 50 or kept <= 0.60: issues.append(f"Speech gate too aggressive for {peak}")
+        if any(pause): issues.append(f"Background leaked into quiet sections {peak}")
+    assert not issues, issues

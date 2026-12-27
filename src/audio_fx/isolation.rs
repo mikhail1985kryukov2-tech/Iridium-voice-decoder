@@ -5,10 +5,33 @@ use nnnoiseless::DenoiseState;
 use std::collections::VecDeque;
 
 const PRE_ROLL: usize = 4; // 40 ms to keep initial consonants
-const START: f32 = 0.65;
-const KEEP: f32 = 0.38;
-const CONFIRM: u8 = 3;
-const RELEASE: usize = PRE_ROLL + 7;
+const START: f32 = 0.48;
+const KEEP: f32 = 0.24;
+const CONFIRM: u8 = 2;
+const RELEASE: usize = PRE_ROLL + 9;
+
+// An upsampled 8 kHz noise burst can fool a model trained at 48 kHz.
+// Require evidence of pitch in the *unprocessed* 30 ms window as well.
+// A single stationary sine has an almost exact second-order recurrence.
+fn voiced(input:&[f32;BLOCK*3]) -> bool {
+    let mean=input.iter().sum::<f32>() / input.len() as f32;
+    let x=input.map(|v|v-mean);
+    let dot=|a:&[f32], b:&[f32]| a.iter().zip(b).map(|(x,y)|x*y).sum::<f32>();
+    let energy=dot(&x,&x);
+    if energy < 40.0*40.0*x.len() as f32 {return false;}
+    let middle=&x[1..x.len()-1];
+    let c=dot(middle,middle);
+    if c < 1.0 {return false;}
+    let k=(dot(&x[2..],middle)+dot(&x,middle))/c;
+    let residue=x.windows(3).map(|v| (v[0]+v[2]-k*v[1]).powi(2)).sum::<f32>();
+    if residue<0.0001*energy {return false;}
+    (20..=114).any(|lag|{
+        let a=&x[..x.len()-lag];
+        let b=&x[lag..];
+        let r=dot(a,b);
+        r > 0.0 && r*r > 0.38*0.38*dot(a,a)*dot(b,b)
+    })
+}
 
 #[derive(Default)]
 struct Gate {
@@ -90,7 +113,8 @@ impl Isolator {
         }
         self.wet.copy_within(FRAME..,0);
         let probability = self.prob;
-        self.prob = self.model.process_frame(&mut self.wet[2*FRAME..], &up);
+        let score=self.model.process_frame(&mut self.wet[2*FRAME..], &up);
+        self.prob = if score >= KEEP && voiced(&self.history) { score } else {0.0};
         if self.ticks <= 3 { return; }
         let block = std::array::from_fn(|i| {
             let start = FRAME + i * FACTOR - RADIUS;
