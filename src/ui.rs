@@ -623,7 +623,7 @@ impl Desk {
         next.labels.options_from(&self.chart.labels);
         self.chart = next;
         self.live.clear();
-        let monitor = (!self.replay && self.preview.is_none()).then(||self.live.clone());
+        let monitor = (!self.replay && self.preview.is_none()).then(|| self.live.clone());
         let job = engine::start(cfg, source, monitor);
         self.inbox = job.meter.inbox.clone();
         self.telemetry = Some(job.meter.clone());
@@ -1184,25 +1184,36 @@ impl Desk {
         }
     }
 
-    fn live_bar(&mut self,ui:&mut Ui,area:Rect) {
-        let p=ui.painter().clone();
-        p.rect_filled(area.shrink2(vec2(0.,2.)),4.,PANEL);
-        let ctrl=&self.live;
-        let running=self.job.is_some();
-        let no_codec=self.job.as_ref().is_some_and(|j|j.meter.packets_only.load(Ordering::Acquire));
-        let mut enabled=ctrl.enabled();
-        let mut volume=ctrl.volume.load(Ordering::Relaxed);
-        let peak=ctrl.level.load(Ordering::Relaxed);
-        let queue=ctrl.buffered_ms.load(Ordering::Relaxed);
-        let skipped=ctrl.skipped.load(Ordering::Relaxed);
-        let error=ctrl.error.lock().ok().and_then(|e|e.clone());
-        let (state,color) = if no_codec {("Нет кодека",RED)}
-            else if error.is_some(){("Сбой звука",RED)}
-            else if !enabled {("Выключен",DIM)}
-            else if !running {("При старте",ACC)}
-            else if peak>0 {("Речь",ACC)}
-            else if queue>0 {("Пауза",DIM)}
-            else {("Ждём речь",DIM)};
+    fn live_bar(&mut self, ui: &mut Ui, area: Rect) {
+        let p = ui.painter().clone();
+        p.rect_filled(area.shrink2(vec2(0., 2.)), 4., PANEL);
+        let ctrl = &self.live;
+        let running = self.job.is_some();
+        let no_codec = self
+            .job
+            .as_ref()
+            .is_some_and(|j| j.meter.packets_only.load(Ordering::Acquire));
+        let mut enabled = ctrl.enabled();
+        let mut volume = ctrl.volume.load(Ordering::Relaxed);
+        let peak = ctrl.level.load(Ordering::Relaxed);
+        let queue = ctrl.buffered_ms.load(Ordering::Relaxed);
+        let skipped = ctrl.skipped.load(Ordering::Relaxed);
+        let error = ctrl.error.lock().ok().and_then(|e| e.clone());
+        let (state, color) = if no_codec {
+            ("Нет кодека", RED)
+        } else if error.is_some() {
+            ("Сбой звука", RED)
+        } else if !enabled {
+            ("Выключен", DIM)
+        } else if !running {
+            ("При старте", ACC)
+        } else if peak > 0 {
+            ("Речь", ACC)
+        } else if queue > 0 {
+            ("Пауза", DIM)
+        } else {
+            ("Ждём речь", DIM)
+        };
         ui.scope_builder(UiBuilder::new().max_rect(area.shrink2(vec2(6.,3.))),|ui|{
             ui.horizontal_centered(|ui|{
                 let toggle=ui.add_enabled(!no_codec,Checkbox::new(&mut enabled,RichText::new("Живой звук").strong().color(TEXT)))
@@ -1255,9 +1266,18 @@ impl Desk {
             self.tuning(ui, row(37., tune), locked);
         }
         self.tabs(ui, row(37. + tune, 27.));
-        let bar = if self.preview.is_some() || (locked && self.replay) {0.} else {32.};
-        if bar>0. {self.live_bar(ui,row(65.+tune,bar));}
-        let plot = Rect::from_min_max(area.min + vec2(0., 65. + tune+bar), area.max - vec2(0., 33.));
+        let bar = if self.preview.is_some() || (locked && self.replay) {
+            0.
+        } else {
+            32.
+        };
+        if bar > 0. {
+            self.live_bar(ui, row(65. + tune, bar));
+        }
+        let plot = Rect::from_min_max(
+            area.min + vec2(0., 65. + tune + bar),
+            area.max - vec2(0., 33.),
+        );
         if self.pane == Pane::Studio {
             ui.scope_builder(UiBuilder::new().max_rect(plot.shrink2(vec2(4.,4.))), |ui| {
                 ui.horizontal(|ui|{
@@ -1390,6 +1410,25 @@ impl eframe::App for Desk {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn live_controls_paint_without_a_radio_or_device() {
+        let ctx = egui::Context::default();
+        let mut desk = Desk::new(Settings::default(), None);
+        for width in [618., 810.] {
+            for enabled in [false, true] {
+                desk.live.enable(enabled);
+                let output = ctx.run(egui::RawInput::default(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let rect = Rect::from_min_size(ui.min_rect().min, vec2(width - 16., 32.));
+                        desk.live_bar(ui, rect);
+                    });
+                });
+                assert!(!output.shapes.is_empty());
+                assert_eq!(desk.live.enabled(), enabled);
+            }
+        }
+    }
+
     #[test]
     fn scale_preserves_label_spacing() {
         for width in [506., 636., 780., 1200.] {

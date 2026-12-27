@@ -95,7 +95,10 @@ impl Output {
     }
 }
 pub fn start(cfg: Settings, source: Source, live: Option<Arc<live::Control>>) -> Session {
-    let meter = Arc::new(Meter { live, ..Meter::default() });
+    let meter = Arc::new(Meter {
+        live,
+        ..Meter::default()
+    });
     let m = meter.clone();
     let (tx, spectrum) = sync_channel(32);
     let task = thread::spawn(move || {
@@ -311,8 +314,12 @@ impl Recent {
 
 // The text detector has a one-second timeline. Leave that path and
 // unattended CLI runs unchanged. Only opt-in voice monitoring uses short blocks.
-fn stride_samples(rate:u32, short:bool) -> usize {
-    if short { rate as usize * 180 / 1000 } else {rate as usize}
+fn stride_samples(rate: u32, short: bool) -> usize {
+    if short {
+        rate as usize * 180 / 1000
+    } else {
+        rate as usize
+    }
 }
 
 fn capture(
@@ -333,12 +340,15 @@ fn capture(
     };
     let (tx, rx) = sync_channel::<Vec<u8>>(128);
     let rate = hw.rate;
-    let live_control = m.live.clone().filter(|_| !m.packets_only.load(Ordering::Acquire));
-    let fast = !text_enabled && live_control.as_ref().is_some_and(|c|c.enabled());
-    let stride = stride_samples(rate,fast);
+    let live_control = m
+        .live
+        .clone()
+        .filter(|_| !m.packets_only.load(Ordering::Acquire));
+    let fast = !text_enabled && live_control.as_ref().is_some_and(|c| c.enabled());
+    let stride = stride_samples(rate, fast);
     let stride_sec = stride as f64 / rate as f64;
-    let (jobs, worker) = sync_channel::<(u64, Vec<u8>, Instant)>(if fast {32} else {6});
-    let codec=PathBuf::from(cfg.codec.trim());
+    let (jobs, worker) = sync_channel::<(u64, Vec<u8>, Instant)>(if fast { 32 } else { 6 });
+    let codec = PathBuf::from(cfg.codec.trim());
     let freq = hw.freq;
     let [low, high] = capture_band(freq, hw.bandwidth);
     let count = m.clone();
@@ -350,7 +360,8 @@ fn capture(
     let mut log = text_enabled.then(|| crate::monitor::Log::new(dir, m.inbox.clone()));
     let simplex = text_enabled && high >= 1_626_000_000 && low <= 1_626_500_000;
     let decode = thread::spawn(move || -> Result<Vec<Frame>, String> {
-        let audio=live_control.map(|c|live::Monitor::start(c, codec, (stride_sec*1000.).round() as u64));
+        let audio = live_control
+            .map(|c| live::Monitor::start(c, codec, (stride_sec * 1000.).round() as u64));
         let mut all: Vec<Frame> = Vec::new();
         let mut tail: Vec<(demod::Burst, bool)> = Vec::new();
         let mut last_time = 0.0;
@@ -430,7 +441,9 @@ fn capture(
                 if !text_enabled {
                     marks.push(f.time, f.hz, "Голос");
                 }
-                if let Some(monitor)=&audio {monitor.offer(&f);}
+                if let Some(monitor) = &audio {
+                    monitor.offer(&f);
+                }
                 all.push(f);
                 count.packets.store(all.len() as u64, Ordering::Release);
             }
@@ -486,7 +499,9 @@ fn capture(
         while buf.len() >= block + overlap {
             let next = buf[block..].to_vec();
             // Bound look-ahead independently of the size of the USB transfer.
-            if fast { buf.truncate(block+overlap); }
+            if fast {
+                buf.truncate(block + overlap);
+            }
             if let Err(
                 std::sync::mpsc::TrySendError::Full(data)
                 | std::sync::mpsc::TrySendError::Disconnected(data),

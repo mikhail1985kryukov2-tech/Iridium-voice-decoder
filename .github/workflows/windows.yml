@@ -35,6 +35,7 @@ jobs:
         shell: powershell
         run: ./bench/speech.ps1
       - run: cargo test --release --locked speech_reaches_speaker -- --ignored --nocapture
-      - run: python bench/voice.py
+      - if: always()
+        run: python bench/voice.py
       - if: always()
         run: cargo clippy --release --locked --all-targets --message-format short

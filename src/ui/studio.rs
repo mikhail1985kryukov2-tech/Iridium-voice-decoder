@@ -322,7 +322,12 @@ impl Studio {
         }
         ui.add_enabled_ui(!busy, |ui| {
             ui.horizontal_wrapped(|ui| {
-                for p in [Profile::Original, Profile::Speech, Profile::Noise, Profile::VoiceOnly] {
+                for p in [
+                    Profile::Original,
+                    Profile::Speech,
+                    Profile::Noise,
+                    Profile::VoiceOnly,
+                ] {
                     let selected = if self.use_fx {
                         self.processed.as_ref().map(|v| v.0) == Some(p)
                     } else {
