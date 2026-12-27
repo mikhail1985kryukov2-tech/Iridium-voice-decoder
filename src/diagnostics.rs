@@ -124,7 +124,10 @@ impl State {
         let now = Instant::now();
         let interval = now.duration_since(self.last).as_secs_f64();
         let cpu = ticks.zip(self.previous_ticks).and_then(|(end, begin)| {
-            percent(end.saturating_sub(begin) as f64 * 1e-7, interval * self.cpus)
+            percent(
+                end.saturating_sub(begin) as f64 * 1e-7,
+                interval * self.cpus,
+            )
         });
         self.previous_ticks = ticks;
         self.last = now;
@@ -137,7 +140,8 @@ impl State {
             cpu,
             ram,
             busy: timing.and_then(|(_, work)| percent(work.as_secs_f64(), interval)),
-            timing: timing.map(|(wait, work)| (wait.as_secs_f64() * 1000., work.as_secs_f64() * 1000.)),
+            timing: timing
+                .map(|(wait, work)| (wait.as_secs_f64() * 1000., work.as_secs_f64() * 1000.)),
             errors: u32::from(failed),
             warnings: u32::from(warning),
         };
@@ -212,29 +216,40 @@ impl Diagnostics {
             return;
         };
         let error = state.csv_error.clone();
-        let mut recent: Vec<_> = state.rows.iter().rev()
+        let mut recent: Vec<_> = state
+            .rows
+            .iter()
+            .rev()
             .filter_map(|r| r.timing.map(|time| (time, r.busy)))
-            .take(120).collect();
+            .take(120)
+            .collect();
         drop(state);
         recent.reverse();
         let fmt = |v: Option<f64>| v.map_or_else(|| "—".to_string(), |x| format!("{x:.1}"));
         ui.label(format!(
             "CPU процесса  {} %    Память  {} МиБ    Блоков  {}",
-            fmt(row.cpu), fmt(row.ram.map(|r| r as f64 / 1048576.)), row.block
+            fmt(row.cpu),
+            fmt(row.ram.map(|r| r as f64 / 1048576.)),
+            row.block
         ));
         if let Some(&((wait, work), busy)) = recent.last() {
             ui.label(format!(
                 "Декодер занят  {} %    Обработка  {work:.1} мс    Очередь  {wait:.1} мс",
                 fmt(busy)
             ));
-            ui.label(format!("От передачи блока до результата  {:.1} мс", wait + work));
+            ui.label(format!(
+                "От передачи блока до результата  {:.1} мс",
+                wait + work
+            ));
             plot(ui, &recent);
         } else {
             ui.label("Повтор файла без IQ-блоков");
         }
         ui.label(format!(
             "Время  {:.2} с    Ошибки сеанса  {}    Предупреждения  {}",
-            row.elapsed_ms / 1000., row.errors, row.warnings
+            row.elapsed_ms / 1000.,
+            row.errors,
+            row.warnings
         ));
         if ui.button("Скопировать CSV").clicked() {
             if let Ok(state) = self.0.lock() {
@@ -243,7 +258,10 @@ impl Diagnostics {
         }
         ui.small("В папке сеанса сохраняется diagnostics.csv. До 4096 последних замеров.");
         if let Some(e) = error {
-            ui.colored_label(ui.visuals().error_fg_color, format!("Ошибка записи CSV — {e}"));
+            ui.colored_label(
+                ui.visuals().error_fg_color,
+                format!("Ошибка записи CSV — {e}"),
+            );
         }
     }
 }
@@ -251,9 +269,8 @@ impl Diagnostics {
 type PlotEntry = ((f64, f64), Option<f64>);
 fn plot(ui: &mut egui::Ui, data: &[PlotEntry]) {
     let max = data.iter().map(|((q, p), _)| q + p).fold(1.0, f64::max);
-    let (area, _) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), 60.0), egui::Sense::hover(),
-    );
+    let (area, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 60.0), egui::Sense::hover());
     let painter = ui.painter_at(area);
     let work = egui::Color32::from_rgb(28, 166, 157);
     let wait = egui::Color32::from_rgb(229, 147, 53);

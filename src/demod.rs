@@ -65,103 +65,105 @@ pub struct Workspace {
 impl Default for Workspace {
     fn default() -> Self {
         Self {
-            planner: FftPlanner::new(), wide: Vec::new(), narrow: vec![C::default(); 2800],
-            scratch: Vec::new(), pulse: rrc(SPS),
+            planner: FftPlanner::new(),
+            wide: Vec::new(),
+            narrow: vec![C::default(); 2800],
+            scratch: Vec::new(),
+            pulse: rrc(SPS),
         }
     }
 }
 
 impl Workspace {
-/// 40 ms windows or longer work best. Caller normally provides one second
-/// with overlap and deduplicates bursts crossing block boundaries by time.
-pub fn demod(
-    &mut self,
-    iq: &[u8],
-    rate: u32,
-    center: u64,
-    data: bool,
-    pulses: Option<&mut pulse::Detector>,
-) -> Vec<Burst> {
-    if !(1_000_000..=20_000_000).contains(&rate) || iq.len() / 2 < rate as usize / 50 {
-        return Vec::new();
-    }
-    let planner = &mut self.planner;
-    let events = detect(iq, rate as usize, planner, data, pulses);
-    if events.is_empty() {
-        return Vec::new();
-    }
+    /// 40 ms windows or longer work best. Caller normally provides one second
+    /// with overlap and deduplicates bursts crossing block boundaries by time.
+    pub fn demod(
+        &mut self,
+        iq: &[u8],
+        rate: u32,
+        center: u64,
+        data: bool,
+        pulses: Option<&mut pulse::Detector>,
+    ) -> Vec<Burst> {
+        if !(1_000_000..=20_000_000).contains(&rate) || iq.len() / 2 < rate as usize / 50 {
+            return Vec::new();
+        }
+        let planner = &mut self.planner;
+        let events = detect(iq, rate as usize, planner, data, pulses);
+        if events.is_empty() {
+            return Vec::new();
+        }
 
-    // A frequency-domain channel cut gives the same 200 ksps processing
-    // bandwidth for the SDRs' different input rates. A 14 ms FFT has 71.4 Hz
-    // bins and its 2,800 central bins give exactly eight samples per symbol.
-    let n = (rate as usize * 14 + 500) / 1000;
-    let fft = planner.plan_fft_forward(n);
-    let ifft = planner.plan_fft_inverse(2800);
-    let centroid_fft = planner.plan_fft_forward(800);
-    let sync_fft = planner.plan_fft_forward(64);
-    let scratch_len = [&fft, &ifft, &centroid_fft, &sync_fft]
-        .iter()
-        .map(|plan| plan.get_inplace_scratch_len())
-        .max()
-        .unwrap_or(0);
-    self.scratch.resize(scratch_len, C::default());
-    self.wide.resize(n, C::default());
-    let (wide,narrow,scratch) = (&mut self.wide, &mut self.narrow, &mut self.scratch);
-    let mut result = Vec::new();
-    let mut previous = None;
-    for (ms, offset) in events {
-        let start = (((ms as i64 - 3) * rate as i64) / 1000) as isize;
-        if previous != Some(start) {
-            // Pad at the edges. Only return frames fully present in the input.
-            let first = start.max(0) as usize;
-            let skip = (-start).max(0) as usize;
-            let count = (n - skip).min(iq.len() / 2 - first);
-            wide.fill(C::default());
-            for (dst, src) in wide[skip..skip + count]
-                .iter_mut()
-                .zip(iq[2 * first..2 * (first + count)].as_chunks::<2>().0.iter())
-            {
-                *dst = sample(src);
+        // A frequency-domain channel cut gives the same 200 ksps processing
+        // bandwidth for the SDRs' different input rates. A 14 ms FFT has 71.4 Hz
+        // bins and its 2,800 central bins give exactly eight samples per symbol.
+        let n = (rate as usize * 14 + 500) / 1000;
+        let fft = planner.plan_fft_forward(n);
+        let ifft = planner.plan_fft_inverse(2800);
+        let centroid_fft = planner.plan_fft_forward(800);
+        let sync_fft = planner.plan_fft_forward(64);
+        let scratch_len = [&fft, &ifft, &centroid_fft, &sync_fft]
+            .iter()
+            .map(|plan| plan.get_inplace_scratch_len())
+            .max()
+            .unwrap_or(0);
+        self.scratch.resize(scratch_len, C::default());
+        self.wide.resize(n, C::default());
+        let (wide, narrow, scratch) = (&mut self.wide, &mut self.narrow, &mut self.scratch);
+        let mut result = Vec::new();
+        let mut previous = None;
+        for (ms, offset) in events {
+            let start = (((ms as i64 - 3) * rate as i64) / 1000) as isize;
+            if previous != Some(start) {
+                // Pad at the edges. Only return frames fully present in the input.
+                let first = start.max(0) as usize;
+                let skip = (-start).max(0) as usize;
+                let count = (n - skip).min(iq.len() / 2 - first);
+                wide.fill(C::default());
+                for (dst, src) in wide[skip..skip + count]
+                    .iter_mut()
+                    .zip(iq[2 * first..2 * (first + count)].as_chunks::<2>().0.iter())
+                {
+                    *dst = sample(src);
+                }
+                fft.process_with_scratch(wide, scratch);
+                previous = Some(start);
             }
-            fft.process_with_scratch(wide, scratch);
-            previous = Some(start);
-        }
-        let bin = (offset * n as f64 / rate as f64).round() as isize;
-        for (i, dst) in narrow.iter_mut().enumerate() {
-            let k = if i < 1400 {
-                i as isize
-            } else {
-                i as isize - 2800
-            };
-            *dst = wide[(bin + k).rem_euclid(n as isize) as usize] / n as f32;
-        }
-        ifft.process_with_scratch(narrow, scratch);
-        if let Some((pos, delta, bits, confidence)) = decode(
-            narrow,
-            &self.pulse,
-            centroid_fft.as_ref(),
-            sync_fft.as_ref(),
-            scratch,
-        ) {
-            let base_time = start as f64 / rate as f64;
-            let first_sym = base_time + pos as f64 / CHANNEL_RATE as f64;
-            let last_sym = first_sym + (NSYM - 1) as f64 / BAUD as f64;
-            if first_sym < 0. || last_sym >= (iq.len() / 2) as f64 / rate as f64 {
-                continue;
+            let bin = (offset * n as f64 / rate as f64).round() as isize;
+            for (i, dst) in narrow.iter_mut().enumerate() {
+                let k = if i < 1400 {
+                    i as isize
+                } else {
+                    i as isize - 2800
+                };
+                *dst = wide[(bin + k).rem_euclid(n as isize) as usize] / n as f32;
             }
-            let carrier = center as f64 + bin as f64 * rate as f64 / n as f64;
-            result.push(Burst {
-                time: first_sym + 16. / BAUD as f64,
-                hz: (carrier + delta as f64).round() as u64,
-                confidence,
-                bits,
-            });
+            ifft.process_with_scratch(narrow, scratch);
+            if let Some((pos, delta, bits, confidence)) = decode(
+                narrow,
+                &self.pulse,
+                centroid_fft.as_ref(),
+                sync_fft.as_ref(),
+                scratch,
+            ) {
+                let base_time = start as f64 / rate as f64;
+                let first_sym = base_time + pos as f64 / CHANNEL_RATE as f64;
+                let last_sym = first_sym + (NSYM - 1) as f64 / BAUD as f64;
+                if first_sym < 0. || last_sym >= (iq.len() / 2) as f64 / rate as f64 {
+                    continue;
+                }
+                let carrier = center as f64 + bin as f64 * rate as f64 / n as f64;
+                result.push(Burst {
+                    time: first_sym + 16. / BAUD as f64,
+                    hz: (carrier + delta as f64).round() as u64,
+                    confidence,
+                    bits,
+                });
+            }
         }
+        result.sort_unstable_by(|a, b| a.time.total_cmp(&b.time));
+        result
     }
-    result.sort_unstable_by(|a, b| a.time.total_cmp(&b.time));
-    result
-}
-
 }
 fn fft_width(rate: usize) -> usize {
     ((rate as f64 * 0.000012).round() as usize) * 4
@@ -798,7 +800,9 @@ mod tests {
     fn rejects_empty_input_and_invalid_rates() {
         for rate in [0, 999_999, 4_000_000, 20_000_001] {
             for enabled in [true, false] {
-                assert!(Workspace::default().demod(&[], rate, 1_624_000_000, enabled, None).is_empty());
+                assert!(Workspace::default()
+                    .demod(&[], rate, 1_624_000_000, enabled, None)
+                    .is_empty());
             }
             assert!(demod_messages(&[], rate, 1_625_500_000).is_empty());
         }

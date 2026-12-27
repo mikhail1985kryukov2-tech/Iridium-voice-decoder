@@ -64,7 +64,11 @@ fn render(input: &[i16], output: &mut [i16], profile: Profile) {
     let (sin, cos) = (2.0 * PI * 100.0 / RATE).sin_cos();
     let a = sin / 2.0_f32.sqrt();
     let b = (1.0 + cos) / 2.0;
-    biquad(&mut signal, [b, -2.0 * b, b], [1.0 + a, -2.0 * cos, 1.0 - a]);
+    biquad(
+        &mut signal,
+        [b, -2.0 * b, b],
+        [1.0 + a, -2.0 * cos, 1.0 - a],
+    );
     let (sin, cos) = (2.0 * PI * 2_100.0 / RATE).sin_cos();
     let alpha = sin / (2.0 * 0.85);
     let gain = 10.0_f32.powf(2.5 / 40.0);

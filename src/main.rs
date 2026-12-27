@@ -1,11 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod acars;
 mod audio_fx;
-mod diagnostics;
 mod brand;
 mod broadcast;
 mod config;
 mod demod;
+mod diagnostics;
 mod engine;
 mod gdb;
 mod markers;

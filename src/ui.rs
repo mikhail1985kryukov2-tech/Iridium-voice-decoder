@@ -7,8 +7,8 @@ use crate::{
 use eframe::egui::{self, *};
 mod overlay;
 mod panel;
-mod studio;
 mod protocols;
+mod studio;
 use std::{
     os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
@@ -116,7 +116,7 @@ fn packets_dialog() -> Option<PathBuf> {
 fn wav_dialog() -> Option<PathBuf> {
     file_dialog("WAV · моно 8 кГц\0*.wav\0")
 }
-fn file_dialog(mask:&str) -> Option<PathBuf> {
+fn file_dialog(mask: &str) -> Option<PathBuf> {
     let mut path = vec![0u16; 32768];
     let filter = wide(mask);
     let mut f: OPENFILENAMEW = unsafe { std::mem::zeroed() };
@@ -577,14 +577,15 @@ impl Desk {
         }
     }
     fn import_file(&mut self, f: PathBuf) {
-        if f.extension().is_some_and(|s|s.eq_ignore_ascii_case("wav")) {
-            self.pane=Pane::Studio;
-            self.stats_tab=false;
-            self.playing=None;
+        if f.extension().is_some_and(|s| s.eq_ignore_ascii_case("wav")) {
+            self.pane = Pane::Studio;
+            self.stats_tab = false;
+            self.playing = None;
             play(None);
             self.error.clear();
             self.studio.open(f);
-        } else if f.extension()
+        } else if f
+            .extension()
             .is_some_and(|s| s.eq_ignore_ascii_case("pcap"))
         {
             self.begin(Source::Pcap(f, false));

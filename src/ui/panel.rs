@@ -522,7 +522,12 @@ impl Desk {
                 .allocate_rect(rect, Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand);
             if resp.clicked() {
-                if pane != Pane::Studio { self.studio.stop(); } else { self.playing = None; play(None); }
+                if pane != Pane::Studio {
+                    self.studio.stop();
+                } else {
+                    self.playing = None;
+                    play(None);
+                }
                 self.pane = pane
             }
             if resp.hovered() {
