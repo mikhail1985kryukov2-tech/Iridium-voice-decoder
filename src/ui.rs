@@ -157,8 +157,8 @@ pub fn open(
     let opt = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_title("Iridium voice decoder")
-            .with_inner_size([810., 498.])
-            .with_min_inner_size([618., 350.])
+            .with_inner_size([810., 530.])
+            .with_min_inner_size([618., 382.])
             .with_icon(icon()),
         ..Default::default()
     };
@@ -534,6 +534,7 @@ struct Desk {
     inbox: crate::messages::Shared,
     close: bool,
     studio: studio::Studio,
+    live: std::sync::Arc<crate::voice::live::Control>,
     stats_tab: bool,
     telemetry: Option<std::sync::Arc<engine::Meter>>,
     playing: Option<Instant>,
@@ -565,6 +566,7 @@ impl Desk {
             inbox: Default::default(),
             close: false,
             studio: Default::default(),
+            live: Default::default(),
             stats_tab: false,
             telemetry: None,
             playing: None,
@@ -620,7 +622,9 @@ impl Desk {
         let mut next = Chart::new(&cfg);
         next.labels.options_from(&self.chart.labels);
         self.chart = next;
-        let job = engine::start(cfg, source);
+        self.live.clear();
+        let monitor = (!self.replay && self.preview.is_none()).then(||self.live.clone());
+        let job = engine::start(cfg, source, monitor);
         self.inbox = job.meter.inbox.clone();
         self.telemetry = Some(job.meter.clone());
         if self.replay {
@@ -1180,6 +1184,54 @@ impl Desk {
         }
     }
 
+    fn live_bar(&mut self,ui:&mut Ui,area:Rect) {
+        let p=ui.painter().clone();
+        p.rect_filled(area.shrink2(vec2(0.,2.)),4.,PANEL);
+        let ctrl=&self.live;
+        let running=self.job.is_some();
+        let no_codec=self.job.as_ref().is_some_and(|j|j.meter.packets_only.load(Ordering::Acquire));
+        let mut enabled=ctrl.enabled();
+        let mut volume=ctrl.volume.load(Ordering::Relaxed);
+        let peak=ctrl.level.load(Ordering::Relaxed);
+        let queue=ctrl.buffered_ms.load(Ordering::Relaxed);
+        let skipped=ctrl.skipped.load(Ordering::Relaxed);
+        let error=ctrl.error.lock().ok().and_then(|e|e.clone());
+        let (state,color) = if no_codec {("Нет кодека",RED)}
+            else if error.is_some(){("Сбой звука",RED)}
+            else if !enabled {("Выключен",DIM)}
+            else if !running {("При старте",ACC)}
+            else if peak>0 {("Речь",ACC)}
+            else if queue>0 {("Пауза",DIM)}
+            else {("Ждём речь",DIM)};
+        ui.scope_builder(UiBuilder::new().max_rect(area.shrink2(vec2(6.,3.))),|ui|{
+            ui.horizontal_centered(|ui|{
+                let toggle=ui.add_enabled(!no_codec,Checkbox::new(&mut enabled,RichText::new("Живой звук").strong().color(TEXT)))
+                    .on_hover_text("Для своих открытых сеансов. Включите до старта без «Текст и данные» для короткой буферизации. Запись сохраняется отдельно.");
+                if toggle.changed(){
+                    ctrl.enable(enabled);
+                    if enabled {self.studio.stop();play(None);self.playing=None;}
+                }
+                ui.colored_label(if enabled{ACC}else{DIM},"Только речь")
+                    .on_hover_text("RNNoise и детектор речи. Шум и сомнительные фрагменты заглушаются.");
+                let level=ui.allocate_exact_size(vec2(if area.width()>700.{60.}else{32.},7.), Sense::hover()).0;
+                p.rect_filled(level,2.,LINE);
+                if peak>0{
+                    let fraction=(peak as f32 / 32768.).sqrt().min(1.);
+                    p.rect_filled(Rect::from_min_size(level.min,vec2(level.width()*fraction,level.height())),2.,ACC);
+                }
+                ui.spacing_mut().slider_width=72.;
+                if ui.add(Slider::new(&mut volume,0..=100).suffix(" %")).on_hover_text("Громкость только для прослушивания").changed(){
+                    ctrl.volume.store(volume,Ordering::Relaxed);
+                }
+                let info=error.unwrap_or_else(||format!("В очереди {queue} мс звука. Пропущено при прослушивании — {skipped}."));
+                ui.colored_label(color,state).on_hover_text(info);
+                if enabled && running && area.width()>=650. {
+                    ui.small(format!("Буфер {queue} мс")).on_hover_text("Длина очереди воспроизведения. Не включает задержку приёмника и звуковой карты.");
+                }
+            });
+        });
+    }
+
     fn page(&mut self, ui: &mut Ui) {
         let area = ui.max_rect().shrink2(vec2(8., 0.));
         let row = |start: f32, height: f32| {
@@ -1203,7 +1255,9 @@ impl Desk {
             self.tuning(ui, row(37., tune), locked);
         }
         self.tabs(ui, row(37. + tune, 27.));
-        let plot = Rect::from_min_max(area.min + vec2(0., 65. + tune), area.max - vec2(0., 33.));
+        let bar = if self.preview.is_some() || (locked && self.replay) {0.} else {32.};
+        if bar>0. {self.live_bar(ui,row(65.+tune,bar));}
+        let plot = Rect::from_min_max(area.min + vec2(0., 65. + tune+bar), area.max - vec2(0., 33.));
         if self.pane == Pane::Studio {
             ui.scope_builder(UiBuilder::new().max_rect(plot.shrink2(vec2(4.,4.))), |ui| {
                 ui.horizontal(|ui|{
@@ -1214,7 +1268,11 @@ impl Desk {
                     if self.stats_tab {
                         if let Some(m)=&self.telemetry {m.diagnostics.ui(ui);} else {ui.label("Начните приём или обработку файла RDV для сбора статистики.");}
                     } else {
-                        self.studio.show(ui,self.output.as_ref().and_then(Output::file));
+                        if locked && self.live.enabled() {
+                            ui.label("Идёт прослушивание. Для сравнения WAV выключите «Живой звук».");
+                        } else {
+                            self.studio.show(ui,self.output.as_ref().and_then(Output::file));
+                        }
                     }
                 });
             });
@@ -1321,6 +1379,7 @@ impl eframe::App for Desk {
     }
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
         play(None);
+        self.live.enable(false);
         self.studio.finish();
         if let Some(j) = self.job.take() {
             j.meter.stop.store(true, Ordering::Release);

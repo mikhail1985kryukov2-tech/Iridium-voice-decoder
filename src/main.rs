@@ -133,7 +133,7 @@ fn launch() -> Result<(), String> {
                     engine::Source::Radio(seconds)
                 }
             };
-            let j = engine::start(cfg, source);
+            let j = engine::start(cfg, source, None);
             let session = j.task.join().map_err(|_| "Сбой обработки")??;
             Ok(serde_json::json!({"dir":session.dir,"summary":session}))
         })();

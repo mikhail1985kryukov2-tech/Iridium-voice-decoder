@@ -1,6 +1,7 @@
 //! Decode authorized, clear Iridium VOC packets to per-series WAV files.
 mod codec;
 mod fec;
+pub mod live;
 
 use codec::Codec;
 use serde::Serialize;

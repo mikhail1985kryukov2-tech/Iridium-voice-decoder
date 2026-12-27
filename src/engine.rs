@@ -4,7 +4,7 @@ use crate::{
     messages::{self, Collector},
     packet, sdr,
     spectrum::{Row, Spectrum},
-    voice::{self, Clip, Frame},
+    voice::{self, live, Clip, Frame},
 };
 use serde::Serialize;
 use std::{
@@ -23,6 +23,7 @@ use std::{
 
 #[derive(Default)]
 pub struct Meter {
+    live: Option<Arc<live::Control>>,
     pub diagnostics: crate::diagnostics::Diagnostics,
     pub directory: std::sync::OnceLock<PathBuf>,
     pub inbox: messages::Shared,
@@ -93,8 +94,8 @@ impl Output {
         (!self.clips.is_empty()).then(|| self.dir.join("Iridium.wav"))
     }
 }
-pub fn start(cfg: Settings, source: Source) -> Session {
-    let meter = Arc::new(Meter::default());
+pub fn start(cfg: Settings, source: Source, live: Option<Arc<live::Control>>) -> Session {
+    let meter = Arc::new(Meter { live, ..Meter::default() });
     let m = meter.clone();
     let (tx, spectrum) = sync_channel(32);
     let task = thread::spawn(move || {
@@ -289,7 +290,7 @@ fn run(
     Ok(output)
 }
 
-// The tail of each second overlaps the next block. Process the overlap
+// The tail of each block overlaps the next block. Process the overlap
 // after both passes so a good detection on either side is retained.
 #[derive(Default)]
 struct Recent {
@@ -306,6 +307,12 @@ impl Recent {
         self.seen.push_back((time, hz));
         true
     }
+}
+
+// The text detector has a one-second timeline. Leave that path and
+// unattended CLI runs unchanged. Only opt-in voice monitoring uses short blocks.
+fn stride_samples(rate:u32, short:bool) -> usize {
+    if short { rate as usize * 180 / 1000 } else {rate as usize}
 }
 
 fn capture(
@@ -325,8 +332,13 @@ fn capture(
         None
     };
     let (tx, rx) = sync_channel::<Vec<u8>>(128);
-    let (jobs, worker) = sync_channel::<(u64, Vec<u8>, Instant)>(6);
     let rate = hw.rate;
+    let live_control = m.live.clone().filter(|_| !m.packets_only.load(Ordering::Acquire));
+    let fast = !text_enabled && live_control.as_ref().is_some_and(|c|c.enabled());
+    let stride = stride_samples(rate,fast);
+    let stride_sec = stride as f64 / rate as f64;
+    let (jobs, worker) = sync_channel::<(u64, Vec<u8>, Instant)>(if fast {32} else {6});
+    let codec=PathBuf::from(cfg.codec.trim());
     let freq = hw.freq;
     let [low, high] = capture_band(freq, hw.bandwidth);
     let count = m.clone();
@@ -338,6 +350,7 @@ fn capture(
     let mut log = text_enabled.then(|| crate::monitor::Log::new(dir, m.inbox.clone()));
     let simplex = text_enabled && high >= 1_626_000_000 && low <= 1_626_500_000;
     let decode = thread::spawn(move || -> Result<Vec<Frame>, String> {
+        let audio=live_control.map(|c|live::Monitor::start(c, codec, (stride_sec*1000.).round() as u64));
         let mut all: Vec<Frame> = Vec::new();
         let mut tail: Vec<(demod::Burst, bool)> = Vec::new();
         let mut last_time = 0.0;
@@ -375,7 +388,7 @@ fn capture(
                     if !(low..=high).contains(&burst.hz) {
                         continue;
                     }
-                    let overlap = burst.time >= 1.0;
+                    let overlap = burst.time >= stride_sec;
                     burst.time += origin;
                     if overlap {
                         tail.push((burst, page));
@@ -417,6 +430,7 @@ fn capture(
                 if !text_enabled {
                     marks.push(f.time, f.hz, "Голос");
                 }
+                if let Some(monitor)=&audio {monitor.offer(&f);}
                 all.push(f);
                 count.packets.store(all.len() as u64, Ordering::Release);
             }
@@ -446,11 +460,11 @@ fn capture(
     let limit = seconds as u64 * rate as u64 * 2;
     let reader = thread::spawn(move || sdr::stream(&config, stop, tx));
     let mut fft = Spectrum::new();
-    let block = rate as usize * 2;
+    let block = stride * 2;
     let overlap = if simplex {
-        block * demod::MESSAGE_OVERLAP_MS / 1000
+        rate as usize * 2 * demod::MESSAGE_OVERLAP_MS / 1000
     } else {
-        block / 50
+        rate as usize * 2 / 50
     };
     let mut buf = Vec::with_capacity(block + overlap);
     let mut actual = 0u64;
@@ -471,19 +485,21 @@ fn capture(
         buf.extend_from_slice(&bytes);
         while buf.len() >= block + overlap {
             let next = buf[block..].to_vec();
+            // Bound look-ahead independently of the size of the USB transfer.
+            if fast { buf.truncate(block+overlap); }
             if let Err(
                 std::sync::mpsc::TrySendError::Full(data)
                 | std::sync::mpsc::TrySendError::Disconnected(data),
             ) = jobs.try_send((base, std::mem::replace(&mut buf, next), Instant::now()))
             {
                 pending = Some(data);
-                base += rate as u64;
+                base += stride as u64;
                 err = Some(String::from(
                     "Декодер не успевает. Снизьте частоту дискретизации.",
                 ));
                 break;
             }
-            base += rate as u64;
+            base += stride as u64;
         }
         if actual >= limit || err.is_some() {
             break;
@@ -673,6 +689,16 @@ mod tests {
         );
         assert_eq!(counts.values().sum::<usize>(), 5);
         assert!(count_by_mhz([]).is_empty());
+    }
+
+    #[test]
+    fn preview_keeps_overlap_and_sample_clock_in_sync() {
+        for rate in [1_024_000, 2_500_000, 8_000_000, 20_000_000] {
+            let stride = stride_samples(rate, true);
+            assert_eq!(stride * 1000, rate as usize * 180);
+            assert_eq!(stride_samples(rate, false), rate as usize);
+            assert_eq!(stride * 50, rate as usize * 9);
+        }
     }
 
     #[test]
