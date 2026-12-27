@@ -118,13 +118,14 @@ fn options(ui: &mut Ui, s: &mut Settings) {
     }
 }
 
-fn tab_titles(width: f32, counts: [u64; 3]) -> [String; 5] {
+fn tab_titles(width: f32, counts: [u64; 3]) -> [String; 6] {
     let mut titles = [
         "Спектр".to_owned(),
         "Метки".to_owned(),
         "Данные".to_owned(),
         "Сообщения".to_owned(),
         "Протоколы".to_owned(),
+        "Студия".to_owned(),
     ];
     if width >= 600. {
         for (t, n) in titles[1..4].iter_mut().zip(counts) {
@@ -493,10 +494,10 @@ impl Desk {
         let labels = tab_titles(r.width(), counts);
         let y = r.center().y;
         let x = r.left();
-        let compact = r.width() < 600.;
+        let compact = r.width() < 720.;
         let button_width = if compact { 120. } else { 126. };
         let free = r.width() - button_width - 7.;
-        let unit = free.min(531.) / 100.;
+        let unit = free.min(650.) / 100.;
         let mut left = x;
         let panes = [
             Pane::Spectrum,
@@ -504,11 +505,12 @@ impl Desk {
             Pane::Data,
             Pane::Messages,
             Pane::Protocols,
+            Pane::Studio,
         ];
         let weights = if compact {
-            [17., 15., 18., 26., 24.]
+            [14., 12., 15., 22., 22., 15.]
         } else {
-            [14., 19., 21., 27., 19.]
+            [12., 15., 17., 23., 19., 14.]
         };
         p.hline(r.x_range(), r.bottom() - 1., Stroke::new(1.0_f32, LINE));
         for (i, pane) in panes.into_iter().enumerate() {
@@ -520,6 +522,7 @@ impl Desk {
                 .allocate_rect(rect, Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand);
             if resp.clicked() {
+                if pane != Pane::Studio { self.studio.stop(); } else { self.playing = None; play(None); }
                 self.pane = pane
             }
             if resp.hovered() {

@@ -6,18 +6,31 @@ permissions:
   contents: read
 jobs:
   build:
+    permissions:
+      contents: write
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
-          persist-credentials: false
+          persist-credentials: true
       - run: |
           rustup default stable
           rustc -V
           cargo metadata --format-version 1 > $null
           if ($LASTEXITCODE) { exit 1 }
           cargo fmt
+          if ($LASTEXITCODE) { exit 1 }
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- Cargo.lock src
+          git diff --cached --quiet
+          if ($LASTEXITCODE -eq 1) {
+            git commit -m "Pin resolved dependencies and apply rustfmt"
+            if ($LASTEXITCODE) { exit 1 }
+            git push origin HEAD:refs/heads/release/0.2.0
+            if ($LASTEXITCODE) { exit 1 }
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: formatted
@@ -30,6 +43,7 @@ jobs:
           key: windows-020-${{ hashFiles('Cargo.lock') }}
           restore-keys: windows-020-
       - run: cargo test --release --locked
+      - run: cargo clippy --release --locked --all-targets --message-format short
       - run: cargo build --release --locked
       - run: Copy-Item target/release/iridium-voice-decoder.exe 'Iridium voice decoder.exe'
       - uses: actions/checkout@v4
