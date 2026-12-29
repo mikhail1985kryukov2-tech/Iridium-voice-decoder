@@ -4,6 +4,7 @@
 use rustfft::{num_complex::Complex32 as C, Fft, FftPlanner};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
+pub mod doppler;
 pub mod itl;
 pub mod pulse;
 pub mod ring;
@@ -142,7 +143,7 @@ impl Workspace {
             if let Some((pos, delta, bits, confidence)) = decode(
                 narrow,
                 &self.pulse,
-                centroid_fft.as_ref(),
+                Some(centroid_fft.as_ref()),
                 sync_fft.as_ref(),
                 scratch,
             ) {
@@ -316,41 +317,52 @@ fn matched(x: &[C], pulse: &[f32], k: usize) -> C {
 fn decode(
     x: &[C],
     pulse: &[f32],
-    centroid_fft: &dyn Fft<f32>,
+    centroid_fft: Option<&dyn Fft<f32>>,
     sync_fft: &dyn Fft<f32>,
     scratch: &mut [C],
 ) -> Option<(usize, f32, String, u8)> {
-    let mut ps = x[1000..1800].to_vec();
-    centroid_fft.process_with_scratch(&mut ps, scratch);
-    let (mut moment, mut total) = (0f32, 0f32);
-    for k in -135i32..=135 {
-        let power = ps[k.rem_euclid(800) as usize].norm_sqr();
-        let w = power * power.sqrt().sqrt();
-        moment += k as f32 * w;
-        total += w;
-    }
-    if total < 1e-12 {
-        return None;
-    }
-    let estimate = moment / total * 250.;
+    let estimate = if let Some(centroid_fft) = centroid_fft {
+        let mut ps = x[1000..1800].to_vec();
+        centroid_fft.process_with_scratch(&mut ps, scratch);
+        let (mut moment, mut total) = (0f32, 0f32);
+        for k in -135i32..=135 {
+            let power = ps[k.rem_euclid(800) as usize].norm_sqr();
+            let w = power * power.sqrt().sqrt();
+            moment += k as f32 * w;
+            total += w;
+        }
+        if total < 1e-12 {
+            return None;
+        }
+        moment / total * 250.
+    } else {
+        0.
+    };
     let mixed = downmix(x, estimate);
-    let y: Vec<C> = (260..1330)
+    // The coasted trial is already centered in time and frequency by
+    // the channel predictor. Search only the residual timing and CFO.
+    let (begin, end, radius) = if centroid_fft.is_some() {
+        (260, 1330, 21i32)
+    } else {
+        (566, 636 + (PREAMBLE.len() - 1) * SPS, 2i32)
+    };
+    let y: Vec<C> = (begin..end)
         .step_by(2)
         .map(|i| matched(&mixed, pulse, i))
         .collect();
     let mut spectrum = [C::default(); 64];
     let (mut peak, mut pos, mut bin) = (0f32, 0usize, 0i32);
-    for i in 0..y.len() - 108 {
+    for i in 0..y.len().checked_sub((PREAMBLE.len() - 1) * (SPS / 2))? {
         spectrum[28..].fill(C::default());
         for j in 0..28 {
             spectrum[j] = y[i + 4 * j] * PREAMBLE[j];
         }
         sync_fft.process_with_scratch(&mut spectrum, scratch);
-        for k in -21i32..=21 {
+        for k in -radius..=radius {
             let score = spectrum[k.rem_euclid(64) as usize].norm_sqr();
             if score > peak {
                 peak = score;
-                pos = 260 + i * 2;
+                pos = begin + i * 2;
                 bin = k;
             }
         }

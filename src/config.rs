@@ -13,7 +13,7 @@ fn settings_path() -> PathBuf {
     let file = if env!("CARGO_PKG_VERSION_PRE").is_empty() {
         "settings.json"
     } else {
-        "settings-dev.json"
+        "settings-live-doppler.json"
     };
     root().join(file)
 }
@@ -49,6 +49,7 @@ pub struct Settings {
     pub minutes: u32,
     pub packets: bool,
     pub messages: bool,
+    pub doppler: bool,
     pub export_sbd: bool,
     pub export_network: bool,
     pub export_gdb: bool,
@@ -69,6 +70,7 @@ impl Default for Settings {
             minutes: 60,
             packets: true,
             messages: false,
+            doppler: true,
             export_sbd: false,
             export_network: false,
             export_gdb: false,
@@ -87,7 +89,13 @@ impl Default for Settings {
 impl Settings {
     pub fn load() -> Self {
         let mut s: Self = std::fs::read(settings_path())
-            .or_else(|_| std::fs::read(root().join("settings.json")))
+            .or_else(|e| {
+                if env!("CARGO_PKG_VERSION_PRE").is_empty() {
+                    return Err(e);
+                }
+                std::fs::read(root().join("settings-dev.json"))
+                    .or_else(|_| std::fs::read(root().join("settings.json")))
+            })
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
@@ -250,8 +258,16 @@ mod tests {
             (1621., 12_000_000, 10_000_000)
         );
         assert!(cfg.packets);
+        assert!(cfg.doppler);
         assert!(!cfg.messages);
         assert!(!cfg.export_sbd && !cfg.export_network && !cfg.export_gdb);
+    }
+    #[test]
+    fn doppler_opt_out_survives_reload() {
+        let cfg: Settings = serde_json::from_str(r#"{"doppler":false}"#).unwrap();
+        let round_trip: Settings =
+            serde_json::from_slice(&serde_json::to_vec(&cfg).unwrap()).unwrap();
+        assert!(!round_trip.doppler);
     }
     #[test]
     fn supported_widths_and_tuning() {

@@ -9,7 +9,7 @@ import zipfile
 def stage():
     base = Path("dist")
     base.mkdir(exist_ok=True)
-    name = "Iridium-voice-decoder-v0.2.1-live.1-windows-x64.zip"
+    name = "Iridium-voice-decoder-v0.2.1-live.2-windows-x64.zip"
     target = base / name
     meta = json.loads(subprocess.check_output([
         "cargo", "metadata", "--locked", "--format-version", "1",
@@ -34,6 +34,8 @@ def stage():
                 if file.is_file() and file.name.lower().startswith(("license", "licence", "copyright", "notice", "copying")):
                     z.write(file, f"licenses/{label}/{file.relative_to(root).as_posix()}")
         z.writestr("THIRD-PARTY-NOTICES.txt", "\n".join(sorted(notices)) + "\n")
+        exe_hash = hashlib.sha256(Path("Iridium voice decoder.exe").read_bytes()).hexdigest().upper()
+        z.writestr("SHA256.txt", f"{exe_hash}  Iridium voice decoder.exe\r\n")
     with zipfile.ZipFile(target) as z:
         assert z.testzip() is None
         assert any(p.startswith("licenses/nnnoiseless-") for p in z.namelist())

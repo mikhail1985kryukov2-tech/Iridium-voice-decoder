@@ -785,6 +785,8 @@ impl Desk {
                         }else{
                         ui.checkbox(&mut s.packets, "Голосовые пакеты · RDV")
                             .on_hover_text("56 байт на кадр. Поток I/Q на диск не записывается.");
+                        ui.checkbox(&mut s.doppler, "Компенсация Доплера для голоса")
+                            .on_hover_text("После трёх кадров программа следит за изменением частоты и повторно ищет пропущенные кадры. Работает с живым звуком и записью.");
                         ui.checkbox(&mut s.messages,"Текст и данные · PCAP, CSV и журналы");
                         ui.separator();
                         ui.colored_label(DIM,"Сохранять содержимое разрешённых передач");
@@ -1028,7 +1030,29 @@ impl Desk {
                 "Кадры в звуковых файлах без учёта пауз",
             )
         });
-        for (name, value, color, tip) in [Some(radio), Some(voc), wav].into_iter().flatten() {
+        let stats = if let Some(o) = out {
+            o.doppler_enabled
+                .then_some((o.doppler_trials, o.additional_voice_frames))
+        } else {
+            self.job
+                .as_ref()
+                .filter(|_| !self.replay && self.cfg.doppler)
+                .map(|job| {
+                    (
+                        job.meter.doppler_trials.load(Ordering::Acquire),
+                        job.meter.additional_voice_frames.load(Ordering::Acquire),
+                    )
+                })
+        };
+        let doppler_tip = stats.map(|(trials, _)| format!(
+            "Кадры, найденные при компенсации Доплера, уже включены в «Голос». Повторных проверок — {trials}."
+        ));
+        let doppler = stats
+            .zip(doppler_tip.as_deref())
+            .map(|((_, recovered), tip)| ("Доплер", recovered, ACC, tip));
+        for (name, value, color, tip) in
+            [Some(radio), Some(voc), wav, doppler].into_iter().flatten()
+        {
             let needed = p
                 .layout_no_wrap(name.into(), FontId::proportional(13.), DIM)
                 .size()

@@ -32,6 +32,8 @@ pub struct Meter {
     pub ms: AtomicU64,
     pub bursts: AtomicU64,
     pub packets: AtomicU64,
+    pub doppler_trials: AtomicU64,
+    pub additional_voice_frames: AtomicU64,
     pub finishing: AtomicBool,
     pub packets_only: AtomicBool,
 }
@@ -74,6 +76,10 @@ pub struct Output {
     pub messages: Option<messages::Totals>,
     pub bursts: u64,
     pub packets: u64,
+    pub doppler_enabled: bool,
+    pub doppler_trials: u64,
+    /// Subset of packets recovered by the second pass, excluding duplicates.
+    pub additional_voice_frames: u64,
     pub rdv_records: Option<u64>,
     pub wav_frames: u64,
     pub clips: Vec<Clip>,
@@ -271,6 +277,9 @@ fn run(
         messages,
         capture_ms: m.ms.load(Ordering::Acquire),
         packets,
+        doppler_enabled: radio && cfg.doppler,
+        doppler_trials: m.doppler_trials.load(Ordering::Acquire),
+        additional_voice_frames: m.additional_voice_frames.load(Ordering::Acquire),
         rdv_records,
         wav_frames: clips.iter().map(|clip| clip.frames as u64).sum(),
         bursts: m.bursts.load(Ordering::Acquire),
@@ -312,11 +321,41 @@ impl Recent {
     }
 }
 
-// The text detector has a one-second timeline. Leave that path and
-// unattended CLI runs unchanged. Only opt-in voice monitoring uses short blocks.
-fn stride_samples(rate: u32, short: bool) -> usize {
-    if short {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Detection {
+    Duplex,
+    Simplex,
+    Recovered,
+}
+
+// A retry from the previous block's overlap can precede a regular detection
+// by a few samples. Prefer the regular frame regardless of its timestamp.
+fn prefer_regular(list: &mut Vec<(demod::Burst, Detection)>) {
+    if !list.iter().any(|(_, kind)| *kind == Detection::Recovered) {
+        return;
+    }
+    let regular: Vec<_> = list
+        .iter()
+        .filter(|(b, kind)| *kind == Detection::Duplex && packet::parse(b).is_some())
+        .map(|(b, _)| (b.time, b.hz))
+        .collect();
+    list.retain(|(b, kind)| {
+        *kind != Detection::Recovered
+            || !regular
+                .iter()
+                .any(|&(time, hz)| (b.time - time).abs() < 0.00028 && b.hz.abs_diff(hz) < 1800)
+    });
+}
+
+// Keep the data decoder's one-second timeline and live audio's 180 ms cadence.
+// In voice-only recording mode the 0.1.7 tracker needs frequent observations.
+fn stride_samples(rate: u32, messages: bool, live: bool, doppler: bool) -> usize {
+    if messages {
+        rate as usize
+    } else if live {
         rate as usize * 180 / 1000
+    } else if doppler {
+        rate as usize / 8
     } else {
         rate as usize
     }
@@ -331,6 +370,7 @@ fn capture(
     spec: SyncSender<Row>,
 ) -> Result<(Vec<Frame>, Option<String>), String> {
     let text_enabled = cfg.messages;
+    let mut predictor = cfg.doppler.then(demod::doppler::Tracker::default);
     let mut file = if cfg.packets {
         let mut f = File::create(dir.join("packets.rdv")).map_err(io)?;
         f.write_all(packet::MAGIC).map_err(io)?;
@@ -344,8 +384,9 @@ fn capture(
         .live
         .clone()
         .filter(|_| !m.packets_only.load(Ordering::Acquire));
-    let fast = !text_enabled && live_control.as_ref().is_some_and(|c| c.enabled());
-    let stride = stride_samples(rate, fast);
+    let monitoring = live_control.as_ref().is_some_and(|c| c.enabled());
+    let stride = stride_samples(rate, text_enabled, monitoring, cfg.doppler);
+    let fast = stride < rate as usize;
     let stride_sec = stride as f64 / rate as f64;
     let (jobs, worker) = sync_channel::<(u64, Vec<u8>, Instant)>(if fast { 32 } else { 6 });
     let codec = PathBuf::from(cfg.codec.trim());
@@ -363,7 +404,7 @@ fn capture(
         let audio = live_control
             .map(|c| live::Monitor::start(c, codec, (stride_sec * 1000.).round() as u64));
         let mut all: Vec<Frame> = Vec::new();
-        let mut tail: Vec<(demod::Burst, bool)> = Vec::new();
+        let mut tail: Vec<(demod::Burst, Detection)> = Vec::new();
         let mut last_time = 0.0;
         let mut channel = Recent::default();
         let mut radio = Recent::default();
@@ -385,16 +426,26 @@ fn capture(
                     Vec::new()
                 };
                 let short = workspace.demod(&buf, rate, freq, text_enabled, pulses.as_mut());
+                let extra = if let Some(tracker) = &mut predictor {
+                    let extra = tracker.recover(&mut workspace, &buf, rate, freq, origin, &short);
+                    count
+                        .doppler_trials
+                        .store(tracker.trials, Ordering::Release);
+                    extra
+                } else {
+                    Vec::new()
+                };
                 if let (Some(p), Some(rec)) = (pulses.as_mut(), log.as_mut()) {
                     p.refine(&buf, rate, freq, origin);
                     for (t, hz, evidence) in p.events.drain(..) {
                         rec.pulse(t, hz, evidence);
                     }
                 }
-                for (mut burst, page) in short
+                for (mut burst, kind) in short
                     .into_iter()
-                    .map(|b| (b, false))
-                    .chain(long.into_iter().map(|b| (b, true)))
+                    .map(|b| (b, Detection::Duplex))
+                    .chain(long.into_iter().map(|b| (b, Detection::Simplex)))
+                    .chain(extra.into_iter().map(|b| (b, Detection::Recovered)))
                 {
                     if !(low..=high).contains(&burst.hz) {
                         continue;
@@ -402,18 +453,20 @@ fn capture(
                     let overlap = burst.time >= stride_sec;
                     burst.time += origin;
                     if overlap {
-                        tail.push((burst, page));
+                        tail.push((burst, kind));
                     } else {
-                        list.push((burst, page));
+                        list.push((burst, kind));
                     }
                 }
             }
+            prefer_regular(&mut list);
             list.sort_by(|(a, _), (b, _)| {
                 a.time
                     .total_cmp(&b.time)
                     .then_with(|| b.confidence.cmp(&a.confidence))
             });
-            for (burst, page) in list {
+            for (burst, kind) in list {
+                let page = kind == Detection::Simplex;
                 if radio.first(burst.time, burst.hz) {
                     count.bursts.fetch_add(1, Ordering::Release);
                 }
@@ -440,6 +493,14 @@ fn capture(
                 }
                 if !text_enabled {
                     marks.push(f.time, f.hz, "Голос");
+                }
+                if let Some(tracker) = &mut predictor {
+                    tracker.observe(f.time, f.hz);
+                    if kind == Detection::Recovered {
+                        count
+                            .additional_voice_frames
+                            .fetch_add(1, Ordering::Release);
+                    }
                 }
                 if let Some(monitor) = &audio {
                     monitor.offer(&f);
@@ -709,10 +770,23 @@ mod tests {
     #[test]
     fn preview_keeps_overlap_and_sample_clock_in_sync() {
         for rate in [1_024_000, 2_500_000, 8_000_000, 20_000_000] {
-            let stride = stride_samples(rate, true);
+            let stride = stride_samples(rate, false, true, true);
             assert_eq!(stride * 1000, rate as usize * 180);
-            assert_eq!(stride_samples(rate, false), rate as usize);
+            assert_eq!(stride_samples(rate, false, true, false), stride);
+            assert_eq!(stride_samples(rate, false, false, false), rate as usize);
             assert_eq!(stride * 50, rate as usize * 9);
+        }
+    }
+
+    #[test]
+    fn voice_recording_updates_predictor_between_short_blocks() {
+        for rate in [1_024_000, 2_500_000, 8_000_000, 12_000_000, 20_000_000] {
+            assert_eq!(stride_samples(rate, false, false, true) * 8, rate as usize);
+            for live in [true, false] {
+                for doppler in [true, false] {
+                    assert_eq!(stride_samples(rate, true, live, doppler), rate as usize);
+                }
+            }
         }
     }
 

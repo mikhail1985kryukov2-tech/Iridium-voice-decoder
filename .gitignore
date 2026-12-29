@@ -15,6 +15,7 @@
 *.writing
 settings.json
 settings-dev.json
+settings-live-doppler.json
 session.json
 iridium-result.json
 messages-status.*
