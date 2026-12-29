@@ -99,15 +99,29 @@ const fn p(
         note,
     }
 }
-const MIX: &str = "Обзор верхних каналов и основной полосы. Включает обработку данных.";
-const VOICE: &str =
-    "Участок с голосовыми кадрами в предыдущих записях. Частоту канала назначает сеть.";
-const SBD: &str = "Участок с ранее принятыми блоками ACARS через SBD. Включает обработку данных.";
+// Keep the full set of observed carriers away from both edges. At 8 MHz
+// bandwidth the extreme carriers were only 32 and 90 kHz from the edges.
+pub const HACKRF_VOICE: Profile = p(
+    "Голос",
+    1622000,
+    10000,
+    9000,
+    false,
+    "Основной режим HackRF. Охватывает и нижнюю часть голосового диапазона.",
+);
+const VOICE: &str = "Каналы назначает сеть. Для других частот измените центр и полосу вручную.";
 const IRA: &str = "Верхние каналы IRA, ITL и пейджинга. Включает обработку данных.";
-const PAIR: &str = "Узкое окно вокруг 1624,23 и 1624,60 МГц.";
-const SECTION: &str = "Часть диапазона. Сохраняет выбранный режим обработки.";
-const HACKRF: [Profile; 9] = [
-    p("Обзор", 1621800, 12000, 10000, true, MIX),
+const MIX: &str = "Обзор голосовых каналов и верхней части диапазона. Включает обработку данных.";
+const HACKRF: [Profile; 3] = [
+    HACKRF_VOICE,
+    p(
+        "Голос · 1624",
+        1624000,
+        4000,
+        3500,
+        false,
+        "Прежний узкий режим с меньшей нагрузкой. Для HackRF рекомендовано от 8 Мвыб/с.",
+    ),
     p(
         "Весь диапазон",
         1621250,
@@ -116,46 +130,23 @@ const HACKRF: [Profile; 9] = [
         true,
         "Охватывает 1616–1626,5 МГц. Включает обработку данных.",
     ),
-    p("Голос · 1624", 1624000, 4000, 3500, false, VOICE),
-    p("ACARS · SBD", 1623500, 8000, 3500, true, SBD),
-    p("Пейджинг · IRA", 1625500, 4000, 3500, true, IRA),
-    p("Узкая полоса", 1624415, 8000, 1750, false, PAIR),
-    p("Нижняя часть", 1618500, 8000, 5000, false, SECTION),
-    p("Середина", 1621000, 8000, 5000, false, SECTION),
-    p("Верхняя часть", 1624000, 8000, 5000, false, SECTION),
 ];
-const RTL: [Profile; 7] = [
+const RTL: [Profile; 3] = [
     p("Голос · 1624", 1624000, 2400, 2000, false, VOICE),
-    p("ACARS · SBD", 1623500, 2400, 2000, true, SBD),
+    p("Голос · 1622", 1622000, 2400, 2000, false, VOICE),
     p("Пейджинг · IRA", 1625500, 2400, 2000, true, IRA),
-    p("Узкая полоса", 1624415, 2048, 1500, false, PAIR),
-    p("Нижняя часть", 1617000, 2400, 2000, false, SECTION),
-    p("Середина", 1621000, 2400, 2000, false, SECTION),
-    p("Верхняя часть", 1625000, 2400, 2000, false, SECTION),
 ];
-const AIRSPY: [Profile; 8] = [
-    p("Обзор", 1621800, 10000, 0, true, MIX),
-    p("Голос · 1624", 1624000, 2500, 2000, false, VOICE),
-    p("ACARS · SBD", 1623500, 2500, 2000, true, SBD),
-    p("Пейджинг · IRA", 1625500, 2500, 2000, true, IRA),
-    p("Узкая полоса", 1624415, 2500, 1500, false, PAIR),
-    p("Нижняя часть", 1617000, 2500, 2000, false, SECTION),
-    p("Середина", 1621000, 2500, 2000, false, SECTION),
-    p("Верхняя часть", 1625000, 2500, 2000, false, SECTION),
-];
-// Keep a selected 3/6 MS/s Airspy in that rate family. The driver
-// checks the actual sample-rate list reported by the radio on open.
-const fn airspy_six() -> [Profile; 8] {
-    let mut list = AIRSPY;
-    let mut i = 0;
-    while i < list.len() {
-        list[i].tuning.rate = if i == 0 { 6_000_000 } else { 3_000_000 };
-        i += 1;
-    }
-    list[0].tuning.hz = 1_624_000_000;
-    list
+// Specify each Airspy rate family explicitly. Moving an entry in the menu
+// must never change its sample rate or center.
+const fn airspy(narrow: u32, wide: u32, center: u64) -> [Profile; 3] {
+    [
+        p("Голос · 1624", 1624000, narrow, 2000, false, VOICE),
+        p("Обзор", center, wide, 0, true, MIX),
+        p("Пейджинг · IRA", 1625500, narrow, 2000, true, IRA),
+    ]
 }
-const AIRSPY_SIX: [Profile; 8] = airspy_six();
+const AIRSPY: [Profile; 3] = airspy(2500, 10000, 1621800);
+const AIRSPY_SIX: [Profile; 3] = airspy(3000, 6000, 1624000);
 pub fn list(driver: usize, rate: u32) -> &'static [Profile] {
     match driver {
         1 => &RTL,
@@ -185,6 +176,8 @@ mod tests {
             (1, 2_400_000),
             (2, 2_500_000),
             (2, 3_000_000),
+            (2, 6_000_000),
+            (2, 10_000_000),
         ] {
             let mut s = Settings::default();
             s.select(driver);
@@ -193,6 +186,7 @@ mod tests {
             s.lna = 16;
             s.vga = 24;
             s.packets = false;
+            assert_eq!(list(driver, rate).len(), 3);
             for (n, p) in list(driver, rate).iter().enumerate() {
                 s.zoom = 8;
                 s.messages = false;
@@ -200,8 +194,10 @@ mod tests {
                 p.apply(&mut s);
                 assert_eq!(name(&s), p.label);
                 assert_eq!(list(driver, rate).len(), list(driver, s.rate).len());
-                if rate == 3_000_000 {
+                if matches!(rate, 3_000_000 | 6_000_000) {
                     assert!(matches!(s.rate, 3_000_000 | 6_000_000))
+                } else if driver == 2 {
+                    assert!(matches!(s.rate, 2_500_000 | 10_000_000))
                 }
                 assert_eq!(
                     (s.driver, s.bias, s.lna, s.vga, s.zoom, s.messages),
@@ -212,16 +208,66 @@ mod tests {
                     .iter()
                     .all(|other| !other.tuning.matches(&s)));
                 let (lo, hi) = p.tuning.limits(&s);
-                if p.label == "Пейджинг · IRA" || p.label == "Весь диапазон" || p.label == "Обзор"
-                {
+                if p.data {
                     assert!(lo <= 1_626_000_000 && hi >= 1_626_500_000)
                 }
-                if p.label == "Весь диапазон" {
+                if driver == 0 && p.data {
                     assert!(lo <= 1_616_000_000)
                 }
             }
         }
     }
+    #[test]
+    fn default_voice_and_full_band_reach_the_driver() {
+        let mut s = Settings::default();
+        for pass in 0..2 {
+            if pass == 1 {
+                s.select(1);
+                s.select(0);
+            }
+            assert_eq!(name(&s), "Голос");
+            let hw = s.hardware();
+            assert_eq!(
+                (hw.freq, hw.rate, hw.bandwidth),
+                (1_622_000_000, 10_000_000, 9_000_000)
+            );
+            assert_eq!(
+                Tuning::from_settings(&s).limits(&s),
+                (1_617_500_000, 1_626_500_000)
+            );
+            assert!(!s.messages);
+        }
+        let full = list(0, s.rate).iter().find(|p| p.data).unwrap();
+        full.apply(&mut s);
+        assert!(s.messages);
+        assert_eq!(
+            Tuning::from_settings(&s).limits(&s),
+            (1_615_250_000, 1_627_250_000)
+        );
+    }
+
+    #[test]
+    fn voice_keeps_recording_options_and_remembers_legacy_tuning() {
+        let mut s: Settings = serde_json::from_str(
+            r#"{"freq":1624.0,"rate":4000000,"bandwidth":0,"messages":true,"minutes":90,"bias":true,"doppler":false,"export_sbd":true}"#
+        ).unwrap();
+        assert_eq!(name(&s), "Голос · 1624");
+        let old = Tuning::from_settings(&s);
+        s.favorites[0] = Some(old);
+        HACKRF_VOICE.apply(&mut s);
+        assert!(s.bias && s.messages && !s.doppler && s.export_sbd);
+        assert_eq!(s.minutes, 90);
+        Tuning::favorite(&s).unwrap().apply(&mut s);
+        assert_eq!(Tuning::from_settings(&s), old);
+        assert_eq!(name(&s), "Мой профиль");
+        let manual: Settings =
+            serde_json::from_str(r#"{"freq":1624.415,"rate":8000000,"bandwidth":1750000}"#)
+                .unwrap();
+        assert_eq!(name(&manual), "Вручную");
+        assert_eq!(manual.hardware().freq, 1_624_415_000);
+        assert_eq!(manual.width(), 1_750_000);
+    }
+
     #[test]
     fn favorites_persist_and_validate() {
         let mut s: Settings = serde_json::from_str("{}").unwrap();

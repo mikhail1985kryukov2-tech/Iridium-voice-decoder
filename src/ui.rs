@@ -722,6 +722,11 @@ impl Desk {
                             }
                         });
                         ui.horizontal(|ui| {
+                            ui.colored_label(DIM, "Профиль");
+                            panel::profile_picker(ui, s, 144.);
+                            ui.colored_label(ACC, panel::band(crate::presets::Tuning::from_settings(s), s));
+                        });
+                        ui.horizontal(|ui| {
                             ui.colored_label(DIM, "Устройство №");
                             if ui.add(DragValue::new(&mut s.index).range(0..=31)).changed() {
                                 s.bias = false;
@@ -833,6 +838,7 @@ impl Desk {
                 next.labels.options_from(&self.chart.labels);
                 self.chart = next;
             }
+            self.chart.zoom = self.draft.zoom as usize;
             self.cfg = self.draft.clone();
             self.error.clear();
             visible = false;
@@ -1434,6 +1440,53 @@ impl eframe::App for Desk {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn settings_pick_a_profile_then_cancel_without_retuning() {
+        let ctx = egui::Context::default();
+        let mut desk = Desk::new(Settings::default(), None);
+        desk.settings = true;
+        let frame = |desk: &mut Desk, click: Option<(Pos2, bool)>| {
+            let mut input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(720., 510.))),
+                ..Default::default()
+            };
+            if let Some((pos, pressed)) = click {
+                input.events.push(Event::PointerMoved(pos));
+                input.events.push(Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                });
+            }
+            ctx.run(input, |ctx| desk.options(ctx))
+                .shapes
+                .into_iter()
+                .filter_map(|s| match s.shape {
+                    Shape::Text(t) => {
+                        Some((t.galley.text().to_owned(), t.pos + t.galley.size() * 0.5))
+                    }
+                    _ => None,
+                })
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        frame(&mut desk, None);
+        for label in ["Голос", "Голос · 1624", "Отмена"] {
+            frame(&mut desk, None);
+            let drawn = frame(&mut desk, None);
+            let at = drawn[label];
+            frame(&mut desk, Some((at, true)));
+            frame(&mut desk, Some((at, false)));
+            if label == "Голос · 1624" {
+                assert_eq!(desk.draft.freq, 1624.);
+                assert_eq!(desk.draft.width(), 3_500_000);
+            }
+        }
+        assert!(!desk.settings);
+        assert_eq!(desk.cfg.freq, 1622.);
+        assert_eq!(desk.cfg.width(), 9_000_000);
+    }
+
     #[test]
     fn live_controls_paint_without_a_radio_or_device() {
         let ctx = egui::Context::default();

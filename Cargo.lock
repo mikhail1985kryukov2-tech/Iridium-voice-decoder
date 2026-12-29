@@ -1052,7 +1052,7 @@ dependencies = [
 
 [[package]]
 name = "iridium-voice-decoder"
-version = "0.2.1-live.2"
+version = "0.2.1-live.3"
 dependencies = [
  "eframe",
  "hound",

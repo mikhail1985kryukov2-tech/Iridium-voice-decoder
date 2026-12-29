@@ -1,4 +1,4 @@
-use crate::sdr;
+use crate::{presets::HACKRF_VOICE, sdr};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 pub const DRIVERS: [&str; 3] = ["hackrf", "rtlsdr", "airspy"];
@@ -13,7 +13,7 @@ fn settings_path() -> PathBuf {
     let file = if env!("CARGO_PKG_VERSION_PRE").is_empty() {
         "settings.json"
     } else {
-        "settings-live-doppler.json"
+        "settings-live-bands.json"
     };
     root().join(file)
 }
@@ -60,9 +60,9 @@ impl Default for Settings {
             favorites: [None; 3],
             driver: 0,
             index: 0,
-            freq: 1624.0,
-            rate: 4_000_000,
-            bandwidth: 0,
+            freq: HACKRF_VOICE.tuning.hz as f64 / 1e6,
+            rate: HACKRF_VOICE.tuning.rate,
+            bandwidth: HACKRF_VOICE.tuning.bandwidth,
             zoom: 1,
             lna: 32,
             vga: 28,
@@ -93,7 +93,8 @@ impl Settings {
                 if env!("CARGO_PKG_VERSION_PRE").is_empty() {
                     return Err(e);
                 }
-                std::fs::read(root().join("settings-dev.json"))
+                std::fs::read(root().join("settings-live-doppler.json"))
+                    .or_else(|_| std::fs::read(root().join("settings-dev.json")))
                     .or_else(|_| std::fs::read(root().join("settings.json")))
             })
             .ok()
@@ -174,6 +175,7 @@ impl Settings {
         self.driver = driver;
         self.rate = self.rates()[0];
         self.bandwidth = 0;
+        crate::presets::list(driver, self.rate)[0].apply(self);
         self.index = 0;
         self.lna = 32;
         self.vga = 28;
@@ -272,7 +274,7 @@ mod tests {
     #[test]
     fn supported_widths_and_tuning() {
         let mut s = Settings::default();
-        assert_eq!(s.width(), 3_500_000);
+        assert_eq!(s.width(), 9_000_000);
         s.freq = 1624.415;
         assert_eq!(s.hardware().freq, 1_624_415_000);
         for d in 0..3 {
@@ -293,13 +295,13 @@ mod tests {
     fn changing_device_or_speed_resets_incompatible_options() {
         let mut s = Settings {
             bias: true,
-            bandwidth: 10_000_000,
+            bandwidth: 12_000_000,
             ..Settings::default()
         };
         s.normalize_width();
         assert_eq!(s.bandwidth, 0);
         s.select(1);
         assert!(!s.bias);
-        assert_eq!(s.width(), s.rate);
+        assert_eq!(s.width(), 2_000_000);
     }
 }

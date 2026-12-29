@@ -24,56 +24,12 @@ fn slot(ui: &mut Ui, r: Rect, add: impl FnOnce(&mut Ui)) {
     });
 }
 fn options(ui: &mut Ui, s: &mut Settings) {
-    ui.set_min_width(317.);
+    ui.set_min_width(338.);
     ui.spacing_mut().item_spacing.y = 1.;
-    let favorite = Tuning::favorite(s);
-    let current = Tuning::from_settings(s);
-    ui.horizontal(|ui| {
-        if ui
-            .add_enabled(favorite.is_some(), Button::new("Мой профиль").small())
-            .on_hover_text(
-                favorite
-                    .map(|f| {
-                        format!(
-                            "{} МГц · {} Мвыб/с · {}",
-                            trim(f.hz as f64 / 1e6),
-                            units(f.rate),
-                            band(f, s)
-                        )
-                    })
-                    .unwrap_or_else(|| "Сначала сохраните текущую настройку".into()),
-            )
-            .clicked()
-        {
-            if let Some(t) = favorite {
-                t.apply(s)
-            }
-            ui.close_menu();
-        }
-        let title = if favorite == Some(current) {
-            "Сохранено"
-        } else if favorite.is_some() {
-            "Заменить текущим"
-        } else {
-            "Сохранить текущий"
-        };
-        if ui
-            .add_enabled(favorite != Some(current), Button::new(title).small())
-            .on_hover_text("Запомнить частоту, скорость и полосу для этого приёмника")
-            .clicked()
-        {
-            s.favorites[s.driver] = Some(current);
-            ui.close_menu();
-        }
-    });
-    ui.separator();
     for p in presets::list(s.driver, s.rate) {
-        if p.label == "Узкая полоса" {
-            ui.separator();
-        }
         let selected = p.matches(s);
         let (row, response) =
-            ui.allocate_exact_size(vec2(ui.available_width(), 21.), Sense::click());
+            ui.allocate_exact_size(vec2(ui.available_width(), 25.), Sense::click());
         if response.hovered() || selected {
             ui.painter().rect_filled(
                 row,
@@ -116,6 +72,60 @@ fn options(ui: &mut Ui, s: &mut Settings) {
             ui.close_menu();
         }
     }
+    ui.separator();
+    let favorite = Tuning::favorite(s);
+    let current = Tuning::from_settings(s);
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(favorite.is_some(), Button::new("Мой профиль").small())
+            .on_hover_text(
+                favorite
+                    .map(|f| {
+                        format!(
+                            "{} МГц · {} Мвыб/с · {}",
+                            trim(f.hz as f64 / 1e6),
+                            units(f.rate),
+                            band(f, s)
+                        )
+                    })
+                    .unwrap_or_else(|| "Сначала сохраните текущую настройку".into()),
+            )
+            .clicked()
+        {
+            if let Some(t) = favorite {
+                t.apply(s)
+            }
+            ui.close_menu();
+        }
+        let title = if favorite == Some(current) {
+            "Сохранено"
+        } else if favorite.is_some() {
+            "Заменить текущим"
+        } else {
+            "Сохранить текущий"
+        };
+        if ui
+            .add_enabled(favorite != Some(current), Button::new(title).small())
+            .on_hover_text("Запомнить частоту, скорость и полосу для этого приёмника")
+            .clicked()
+        {
+            s.favorites[s.driver] = Some(current);
+            ui.close_menu();
+        }
+    });
+}
+
+pub(super) fn profile_picker(ui: &mut Ui, s: &mut Settings, width: f32) {
+    ComboBox::from_id_salt("preset")
+        .width(width)
+        .height(155.)
+        .selected_text(RichText::new(presets::name(s)).color(ACC))
+        .show_ui(ui, |ui| options(ui, s))
+        .response
+        .on_hover_text(format!(
+            "Полоса поиска {}",
+            band(Tuning::from_settings(s), s)
+        ));
 }
 
 fn tab_titles(width: f32, counts: [u64; 3]) -> [String; 6] {
@@ -398,13 +408,7 @@ impl Desk {
                 );
             }
             slot(ui, cols[0], |ui| {
-                ComboBox::from_id_salt("preset")
-                    .width(cols[0].width())
-                    .height((ui.ctx().screen_rect().height() - 99.).clamp(170., 254.))
-                    .selected_text(RichText::new(name).color(ACC))
-                    .show_ui(ui, |ui| options(ui, s))
-                    .response
-                    .on_hover_text(format!("Полоса поиска {needle}"));
+                profile_picker(ui, s, cols[0].width());
             });
             slot(ui, cols[1], |ui| {
                 ui.add_sized(
