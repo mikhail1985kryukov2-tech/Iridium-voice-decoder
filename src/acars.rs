@@ -12,6 +12,10 @@ pub struct Block {
     pub continued: bool,
     pub parity_errors: usize,
     pub text_bytes: usize,
+    // The address and text have the same retention policy as the SBD body.
+    // Only the opt-in display and export paths may include them.
+    #[serde(skip)]
+    pub address: String,
     #[serde(skip)]
     pub text: String,
 }
@@ -61,6 +65,11 @@ pub fn decode(bytes: &[u8]) -> Option<Block> {
     if ping && tail != 3 {
         return None;
     }
+    let address = if parity_errors == 0 && rest[1..8].iter().all(|c| matches!(c, 32..=126)) {
+        String::from_utf8(rest[1..8].to_vec()).ok()?
+    } else {
+        String::new()
+    };
     let text = if parity_errors == 0 {
         msg.iter()
             .map(|&c| match c {
@@ -72,6 +81,7 @@ pub fn decode(bytes: &[u8]) -> Option<Block> {
         String::new()
     };
     Some(Block {
+        address,
         label,
         mode: char::from(rest[0]),
         ack: rest[8],

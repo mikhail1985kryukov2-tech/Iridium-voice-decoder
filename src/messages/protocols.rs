@@ -4,9 +4,24 @@ use crate::{
     gdb::Event,
 };
 use serde_json::{json, Value};
+use std::fmt::Write as _;
+
+fn header_char(c: u8) -> String {
+    match c {
+        0x15 => "NAK".into(),
+        0x06 => "ACK".into(),
+        33..=126 => char::from(c).to_string(),
+        _ => format!("0x{c:02X}"),
+    }
+}
 
 impl Collector {
     fn event(&mut self, b: &Burst, kind: &'static str, text: String, info: Value) {
+        self.record_event(b, kind, text, &info);
+        self.protocol_info = Some(info);
+    }
+
+    fn record_event(&mut self, b: &Burst, kind: &'static str, text: String, info: &Value) {
         let ms = (b.time * 1000.).round() as u64;
         let mut inbox = self.shared.lock().unwrap();
         if inbox.events.len() >= 500 {
@@ -30,43 +45,85 @@ impl Collector {
                 self.shared.lock().unwrap().error = Some(format!("Журнал протоколов · {e}"));
             }
         }
-        self.protocol_info = Some(info);
     }
 
     pub(super) fn aircraft(&mut self, b: &Burst, block: crate::acars::Block) -> String {
-        let mut text = if block.parity_errors != 0 {
+        let mut fields = json!(block);
+        // PCAP already carries the opt-in raw PDU. Keep protocol metadata
+        // small and avoid copying the decoded payload back into the trace.
+        self.protocol_info = Some(fields.clone());
+        if block.parity_errors != 0 {
             self.stats.acars_parity_failed += 1;
-            format!("ACARS? · CRC OK · ошибок чётности {}", block.parity_errors)
-        } else {
-            self.stats.acars_blocks += 1;
-            self.stats.acars_pings += u64::from(block.ping);
-            format!(
-                "ACARS {} · {} · {} Б",
+            let text = format!(
+                "ACARS? {} · CRC OK · ошибок чётности {} · {}",
                 block.label,
+                block.parity_errors,
                 if block.ping {
-                    "служебный"
-                } else if block.continued {
-                    "продолжение"
+                    "служебный блок без текста"
                 } else {
-                    "конец блока"
-                },
-                block.text_bytes
-            )
-        };
-        if self.export_sbd && !block.text.is_empty() {
-            text.push('\n');
-            text.push_str(&block.text)
+                    "содержимое не подтверждено"
+                }
+            );
+            self.record_event(b, "ACARS?", text.clone(), &fields);
+            return text;
         }
-        self.event(
-            b,
-            if block.parity_errors > 0 {
-                "ACARS?"
-            } else {
-                "ACARS"
-            },
-            text.clone(),
-            json!(block),
+        self.stats.acars_blocks += 1;
+        self.stats.acars_pings += u64::from(block.ping);
+        let mut text = format!("ACARS {}", block.label);
+        let address = block.address.trim_matches(['.', ' ']);
+        if self.export_sbd && !address.is_empty() {
+            fields["address"] = json!(block.address);
+            let _ = write!(text, " · борт {address}");
+        }
+        let _ = write!(
+            text,
+            " · блок {} · ACK {} · режим {}",
+            header_char(block.block_id),
+            header_char(block.ack),
+            block.mode
         );
+        if block.ping {
+            text.push_str(" · служебное подтверждение без текста");
+        } else {
+            if block.continued {
+                text.push_str(" · фрагмент ETB, ожидается продолжение");
+            }
+            if block.text_bytes == 0 {
+                text.push_str(" · без текста");
+            } else {
+                self.stats.acars_text_blocks += 1;
+                let _ = write!(text, " · текст {} Б", block.text_bytes);
+                let ms = (b.time * 1000.).round() as u64;
+                if self.export_sbd {
+                    fields["text"] = json!(block.text);
+                    text.push('\n');
+                    text.push_str(&block.text);
+                    self.save_message(&Entry {
+                        ms,
+                        hz: b.hz,
+                        kind: if block.continued {
+                            "ACARS-ETB"
+                        } else {
+                            "ACARS"
+                        },
+                        text: block.text,
+                    });
+                } else {
+                    text.push_str(" · показ текста отключён в «Настройки → Запись → SBD и ACARS»");
+                }
+                let mut inbox = self.shared.lock().unwrap();
+                if inbox.acars_text.len() >= 200 {
+                    inbox.acars_text.pop_front();
+                }
+                inbox.acars_text.push_back(Entry {
+                    ms,
+                    hz: b.hz,
+                    kind: "ACARS",
+                    text: text.clone(),
+                });
+            }
+        }
+        self.record_event(b, "ACARS", text.clone(), &fields);
         text
     }
     pub(super) fn position(&mut self, b: &Burst, pos: Position) {

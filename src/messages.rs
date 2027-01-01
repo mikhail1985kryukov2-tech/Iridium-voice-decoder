@@ -20,6 +20,7 @@ pub struct Totals {
     pub ira_orbit: u64,
     pub ira_beams: u64,
     pub acars_blocks: u64,
+    pub acars_text_blocks: u64,
     pub acars_pings: u64,
     pub acars_parity_failed: u64,
     pub ppp_frames: u64,
@@ -76,6 +77,8 @@ pub struct Inbox {
     pub export_sbd: bool,
     pub stats: Totals,
     pub entries: VecDeque<Entry>,
+    // Keep rare text blocks available after routine traffic fills the main log.
+    pub acars_text: VecDeque<Entry>,
     pub error: Option<String>,
     pub data: VecDeque<Entry>,
     pub sbd_events: VecDeque<Entry>,
@@ -375,18 +378,21 @@ impl Collector {
         } else {
             self.stats.sms += 1;
         }
-        if self.save {
-            if let Err(err) = export(&self.dir, &e) {
-                self.save = false;
-                self.shared.lock().unwrap().error = Some(format!("Запись сообщений · {err}"));
-            }
-        }
+        self.save_message(&e);
         let mut inbox = self.shared.lock().unwrap();
         if inbox.entries.len() >= 200 {
             inbox.entries.pop_front();
         }
         inbox.entries.push_back(e);
         Some(kind)
+    }
+    fn save_message(&mut self, entry: &Entry) {
+        if self.save {
+            if let Err(err) = export(&self.dir, entry) {
+                self.save = false;
+                self.shared.lock().unwrap().error = Some(format!("Запись сообщений · {err}"));
+            }
+        }
     }
     pub fn publish(&mut self, elapsed: f64) {
         self.stats.ida_candidates = self.phone.headers();

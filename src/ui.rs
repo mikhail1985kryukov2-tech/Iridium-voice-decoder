@@ -529,6 +529,7 @@ struct Desk {
     replay: bool,
     sbd_source: Option<PathBuf>,
     only_sbd: bool,
+    only_acars_text: bool,
     protocols: protocols::View,
     pane: Pane,
     inbox: crate::messages::Shared,
@@ -561,6 +562,7 @@ impl Desk {
             replay: false,
             sbd_source: None,
             only_sbd: false,
+            only_acars_text: false,
             protocols: Default::default(),
             pane: Pane::Spectrum,
             inbox: Default::default(),
@@ -604,6 +606,7 @@ impl Desk {
         }
         self.studio.stop();
         self.protocols = Default::default();
+        self.only_acars_text = false;
         self.sbd_source = if let Source::Pcap(file, _) = &source {
             Some(file.clone())
         } else {
@@ -799,8 +802,8 @@ impl Desk {
                             .on_hover_text("Только свои или разрешённые открытые данные. Записывает содержимое после проверки всех частей.");
                         ui.checkbox(&mut s.export_network, "PPP и IPv4 · network.pcap")
                             .on_hover_text("Только свои или разрешённые открытые данные. Записывает кадры LCP, IPCP и IPv4 с содержимым, до 64 МиБ.");
-                        ui.checkbox(&mut s.export_sbd, "SBD и ACARS · PCAP и BIN")
-                            .on_hover_text("Только для собственных или разрешённых открытых данных. Сохраняет байты сегментов в PCAP и полные сообщения в папку sbd. При повторе PCAP создаёт BIN в новой папке.");
+                        ui.checkbox(&mut s.export_sbd, "SBD и ACARS · PCAP, BIN и текст")
+                            .on_hover_text("Для своих или разрешённых данных. Сохраняет байты SBD и показывает проверенный текст ACARS. Адрес и текст попадут в protocols.jsonl, текст также в messages.txt и messages.csv. При повторе PCAP создаётся новая папка.");
                         if !s.messages&&(s.export_sbd||s.export_gdb||s.export_network){
                             ui.colored_label(DIM,"Для записи из эфира включите «Текст и данные».");
                         }
@@ -1151,6 +1154,10 @@ impl Desk {
                     ui.colored_label(DIM, "Фильтр SMS");
                     ui.monospace("gsm_sms");
                 }
+                if !data {
+                    ui.checkbox(&mut self.only_acars_text,format!("Только ACARS с текстом ({})",t.acars_text_blocks))
+                        .on_hover_text("Последние 200 проверенных текстовых блоков ACARS. Служебные подтверждения не входят.");
+                }
                 if data && self.sbd_source.is_none() && !self.only_sbd {
                     ui.separator();
                     ui.colored_label(DIM, format!("Сигн. SMS  {}", t.sms_signals))
@@ -1171,11 +1178,13 @@ impl Desk {
             if let Some(e) = &inbox.error {
                 ui.colored_label(RED, e);
             }
-            let entries=if !data{&inbox.entries}else if self.only_sbd{&inbox.sbd_events}else{&inbox.data};
+            let entries=if !data && self.only_acars_text{&inbox.acars_text}else if !data{&inbox.entries}else if self.only_sbd{&inbox.sbd_events}else{&inbox.data};
             if entries.is_empty() {
                 ui.colored_label(
                     DIM,
-                    if self.sbd_source.is_some() {
+                    if !data && self.only_acars_text {
+                        "Пока нет проверенных блоков ACARS с текстом. Служебные блоки _d не содержат текста."
+                    }else if self.sbd_source.is_some() {
                         "Нет записей для этой вкладки"
                     }else if self.replay {
                         "В RDV только голос"
@@ -1191,7 +1200,7 @@ impl Desk {
                 );
             }
             ScrollArea::vertical()
-                .id_salt(("local_messages",data,self.only_sbd))
+                .id_salt(("local_messages",data,self.only_sbd,self.only_acars_text))
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     for item in entries.iter().rev() {
