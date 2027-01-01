@@ -206,14 +206,7 @@ fn lanes(bits: &[u8]) -> [u64; 2] {
 }
 
 fn crc(data: &[u8]) -> u16 {
-    let mut value = 0xffffu16;
-    for &byte in data {
-        value ^= u16::from(byte) << 8;
-        for _ in 0..8 {
-            value = (value << 1) ^ if value & 0x8000 != 0 { 0x1021 } else { 0 };
-        }
-    }
-    value
+    crate::checksum::ccitt(data, 0xffff)
 }
 
 fn decode(bits: &[u8]) -> Option<Frame> {

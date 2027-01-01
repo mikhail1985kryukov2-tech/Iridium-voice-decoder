@@ -37,14 +37,7 @@ fn decode64(src: &[u8]) -> Option<Vec<u8>> {
         .then_some(bytes)
 }
 fn xmodem(bytes: &[u8]) -> u16 {
-    let mut v = 0u16;
-    for b in bytes {
-        v ^= (*b as u16) << 8;
-        for _ in 0..8 {
-            v = (v << 1) ^ if v & 0x8000 != 0 { 0x1021 } else { 0 };
-        }
-    }
-    v
+    crate::checksum::ccitt(bytes, 0)
 }
 fn checked_body(bytes: &[u8]) -> Option<&[u8]> {
     let mut n = 0usize;

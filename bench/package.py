@@ -9,7 +9,7 @@ import zipfile
 def stage():
     base = Path("dist")
     base.mkdir(exist_ok=True)
-    name = "Iridium-voice-decoder-v0.2.1-windows-x64.zip"
+    name = "Iridium-voice-decoder-v0.2.2-windows-x64.zip"
     target = base / name
     meta = json.loads(subprocess.check_output([
         "cargo", "metadata", "--locked", "--format-version", "1",

@@ -1,6 +1,8 @@
 //! ACARS over Iridium SBD. Require a whole block, valid BCS and framing.
 //! A parity warning is diagnostic only and never releases text.
 use serde::Serialize;
+pub mod assembly;
+pub mod russian;
 
 #[derive(Debug, Serialize)]
 pub struct Block {

@@ -227,7 +227,7 @@ mod tests {
             assert!(inbox.events[0].text.contains("без текста"));
             assert!(inbox.events[0].text.contains("блок M · ACK 5"));
             assert!(inbox.acars_text[1].text.contains("ETB"));
-            assert_eq!(inbox.acars_text[0].text.contains("MESSAGE"), enabled);
+            assert_eq!(inbox.acars_text[0].body.contains("MESSAGE"), enabled);
             assert_eq!(inbox.entries[1].text.contains("MESSAGE"), enabled);
             assert_eq!(inbox.sbd_events[0].text.contains("TEST1"), enabled);
             assert!(inbox.events.iter().all(|e| !e.text.contains("BAD-")));
@@ -263,6 +263,88 @@ mod tests {
                 );
                 assert!(!txt.exists() && !csv.exists() && !dir.join("sbd").exists());
                 assert!(inbox.acars_text[0].text.contains("отключён"));
+            }
+        }
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn acars_replay_updates_one_reading_and_preserves_every_raw_block() {
+        use crate::acars::assembly::State;
+        let base = std::env::temp_dir().join(format!("ivd-multipart-test-{}", std::process::id()));
+        for enabled in [false, true] {
+            let dir = base.join(enabled.to_string());
+            fs::create_dir_all(&dir).unwrap();
+            let mut c = Collector::new(&dir, Default::default(), enabled);
+            let start = acars_packet(b"2..TEST15A9M\x02TEST ARR ATIS C 0900Z EXP I\x17", false);
+            let end = acars_packet(b"2..TEST15A9N\x02LS APCH\x03", false);
+            let bad = acars_packet(b"2..TEST15A9N\x02FALSE\x03", true);
+            let partial = acars_packet(b"2..TEST15A9P\x02NEXT\x17", false);
+            for (i, p) in [&start, &start, &bad, &end, &end, &partial]
+                .iter()
+                .enumerate()
+            {
+                let b = Burst {
+                    time: i as f64,
+                    hz: 1_622_000_000 + i as u64 * 41000,
+                    confidence: 100,
+                    bits: String::new(),
+                };
+                c.replay_packet(&b, p);
+                c.publish(b.time);
+                if i == 0 {
+                    assert_eq!(c.stats.acars_pending, u64::from(enabled));
+                }
+            }
+            c.publish(f64::INFINITY);
+            let inbox = c.shared.lock().unwrap();
+            let t = inbox.stats;
+            assert_eq!(
+                (t.acars_pending, t.acars_parity_failed, t.acars_text_blocks),
+                (0, 1, 5)
+            );
+            let log = fs::read_to_string(dir.join("protocols.jsonl")).unwrap();
+            assert!(!log.contains("FALSE"));
+            let rows: Vec<Value> = log
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            if enabled {
+                assert_eq!(
+                    (t.acars_assembled, t.acars_duplicates, t.acars_incomplete),
+                    (1, 2, 1)
+                );
+                assert_eq!(inbox.acars_text.len(), 2);
+                let joined = &inbox.acars_text[0];
+                assert_eq!(joined.state, State::Joined);
+                assert_eq!(joined.body, "TEST ARR ATIS C 0900Z EXP ILS APCH");
+                assert!(joined.ru.contains("курсо-глиссадной"));
+                assert_eq!(inbox.acars_text[1].state, State::Incomplete);
+                assert_eq!(rows[3]["fields"]["text"], "LS APCH");
+                assert_eq!(rows[3]["fields"]["assembled_text"], joined.body);
+                assert_eq!(rows[3]["fields"]["interpretation_ru"], joined.ru);
+                assert_eq!(rows[3]["fields"]["reassembly"]["sequence"], "MN");
+                let csv = fs::read_to_string(dir.join("messages.csv")).unwrap();
+                assert_eq!(csv.matches("ACARS-MULTI").count(), 1);
+                assert!(csv.contains(&joined.body));
+            } else {
+                assert_eq!(
+                    (t.acars_assembled, t.acars_incomplete, t.acars_duplicates),
+                    (0, 0, 0)
+                );
+                assert!(inbox
+                    .acars_text
+                    .iter()
+                    .all(|e| e.body.is_empty() && e.ru.is_empty()));
+                for s in [
+                    "ATIS",
+                    "TEST1",
+                    "reassembly",
+                    "interpretation_ru",
+                    "assembled_text",
+                ] {
+                    assert!(!log.contains(s));
+                }
             }
         }
         fs::remove_dir_all(base).unwrap();

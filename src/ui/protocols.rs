@@ -12,10 +12,119 @@ pub(super) struct View {
     pub(super) map: bool,
     filter: &'static str,
     diagnostics: bool,
+    joined_only: bool,
+    hide_original: bool,
     zoom: u8,
     center: Vec2,
 }
+
+pub(super) struct Readings {
+    stats: crate::messages::Totals,
+    enabled: bool,
+    rows: std::collections::VecDeque<crate::messages::Reading>,
+}
+impl From<&crate::messages::Inbox> for Readings {
+    fn from(inbox: &crate::messages::Inbox) -> Self {
+        Self {
+            stats: inbox.stats,
+            enabled: inbox.export_sbd,
+            rows: inbox.acars_text.clone(),
+        }
+    }
+}
 impl View {
+    pub(super) fn readings(&mut self, ui: &mut Ui, snapshot: Readings) {
+        use crate::acars::assembly::State;
+        let Readings {
+            stats: t,
+            enabled,
+            rows,
+        } = snapshot;
+        if enabled {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(ACC, format!("Собрано {}", t.acars_assembled));
+                ui.colored_label(
+                    DIM,
+                    format!(
+                        "В сборке {} · неполных {} · повторов {}",
+                        t.acars_pending, t.acars_incomplete, t.acars_duplicates
+                    ),
+                );
+                if t.acars_gaps + t.acars_conflicts > 0 {
+                    ui.colored_label(
+                        GOLD,
+                        format!(
+                            "Пропуски {} · конфликты {}",
+                            t.acars_gaps, t.acars_conflicts
+                        ),
+                    );
+                }
+                ui.checkbox(&mut self.joined_only, "Только собранные");
+                ui.checkbox(&mut self.hide_original, "Скрыть оригинал");
+            });
+            ui.colored_label(
+                DIM,
+                "Русский разбор · справочно, не для навигации. Сверяйте с оригиналом.",
+            );
+        } else {
+            ui.colored_label(GOLD,"Включите «Настройки → Запись → SBD и ACARS» и снова откройте PCAP с сохранёнными данными SBD.");
+        }
+        ui.separator();
+        let mut visible = rows
+            .iter()
+            .rev()
+            .filter(|e| !enabled || !self.joined_only || e.state == State::Joined)
+            .peekable();
+        if visible.peek().is_none() {
+            ui.colored_label(DIM,if enabled && self.joined_only {"Нет собранных многочастных сообщений среди последних записей."} else {"Пока нет проверенных блоков ACARS с текстом. Служебные подтверждения _d не содержат текста."});
+        }
+        ScrollArea::vertical()
+            .id_salt(("acars_readings", self.joined_only, self.hide_original))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for e in visible {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.monospace(format!("+{}.{:03}", time(e.ms), e.ms % 1000));
+                        if enabled {
+                            ui.colored_label(
+                                if matches!(e.state, State::Single | State::Joined) {
+                                    ACC
+                                } else {
+                                    GOLD
+                                },
+                                e.state.caption(),
+                            );
+                        }
+                        if e.hz != 0 {
+                            ui.colored_label(DIM, format!("{:.6} МГц", e.hz as f64 / 1e6));
+                        }
+                        if enabled
+                            && !e.body.is_empty()
+                            && ui.small_button("Копировать текст").clicked()
+                        {
+                            ui.ctx().copy_text(e.body.clone());
+                        }
+                    });
+                    ui.add(
+                        Label::new(RichText::new(&e.text).color(DIM))
+                            .wrap()
+                            .selectable(true),
+                    );
+                    if enabled {
+                        ui.add(Label::new(&e.ru).wrap().selectable(true));
+                        if !self.hide_original {
+                            ui.add(
+                                Label::new(RichText::new(&e.body).monospace().color(ACC))
+                                    .wrap()
+                                    .selectable(true),
+                            );
+                        }
+                    }
+                    ui.separator();
+                }
+            });
+    }
+
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,
@@ -26,7 +135,6 @@ impl View {
     ) {
         let inbox = shared.lock().unwrap();
         let stats = inbox.stats;
-        let export_sbd = inbox.export_sbd;
         let map: Vec<_> = if self.map {
             inbox.map.iter().copied().collect()
         } else {
@@ -62,7 +170,8 @@ impl View {
                         ("GDB",format!("GDB {}",p.gdb_complete)),
                         ("SBD","SBD · SMS · MSG".to_string()),
                     ] {
-                        ui.selectable_value(&mut self.filter,n,title);
+                        let response=ui.selectable_value(&mut self.filter,n,title);
+                        if n==ACARS_TEXT {response.on_hover_text("Число проверенных блоков с текстом. Продолжения объединяются в одну запись.");}
                     }
                 }
             });
@@ -73,13 +182,18 @@ impl View {
                 if zone.height()>20.{self.draw(ui,zone,&map,ms)}
                 return;
             }
+            if self.filter==ACARS_TEXT {
+                let snapshot=Readings::from(&*shared.lock().unwrap());
+                self.readings(ui,snapshot);
+                return;
+            }
             ui.horizontal_wrapped(|ui|{
                 if let Some(path)=network.filter(|p|stats.ppp_frames>0 && pcap_ready(p)) {
                     if ui.small_button("Wireshark · PPP").on_hover_text("Открыть network.pcap текущего сеанса").clicked(){
                         if let Err(e)=open_wireshark(path){alert(&e)}
                     }
                 }
-                if stats.acars_parity_failed>0 && self.filter != ACARS_TEXT {
+                if stats.acars_parity_failed>0 {
                     ui.checkbox(&mut self.diagnostics,format!("ACARS? {}",stats.acars_parity_failed))
                     .on_hover_text("Показать блоки с верной CRC и ошибками чётности. В общий счётчик ACARS они не входят.");
                 }
@@ -90,16 +204,11 @@ impl View {
                 let inbox = shared.lock().unwrap();
                 match self.filter {
                     "" => inbox.events.clone(),
-                    ACARS_TEXT => inbox.acars_text.clone(),
                     group => inbox.by_protocol.get(group).cloned().unwrap_or_default(),
                 }
             };
             ui.separator();
-            if self.filter == ACARS_TEXT && entries.is_empty() {
-                ui.colored_label(DIM,"Пока нет проверенных блоков ACARS с текстом. Служебные подтверждения _d не содержат текста.");
-            } else if self.filter == ACARS_TEXT && !export_sbd {
-                ui.colored_label(GOLD,"Включите «Настройки → Запись → SBD и ACARS» и снова откройте PCAP с сохранёнными данными SBD.");
-            } else if !entries.iter().any(|e|e.kind!="ACARS?" || self.diagnostics){
+            if !entries.iter().any(|e|e.kind!="ACARS?" || self.diagnostics){
                 ui.colored_label(DIM,format!("Нет событий в выборке. Собрано SBD {} · кадров IIP {} · пустых IMS {}",stats.sbd.sbd_complete,stats.iip_frames,stats.ims_empty));
             }
             ScrollArea::vertical().id_salt(("protocols",self.filter)).auto_shrink([false,false]).show(ui,|ui|{
@@ -279,7 +388,15 @@ mod tests {
                 text: s.into(),
             };
             inbox.events.push_back(entry("ACARS _d"));
-            inbox.acars_text.push_back(entry("ACARS H1\nTEST PAYLOAD"));
+            inbox.acars_text.push_back(crate::messages::Reading {
+                id: 1,
+                ms: 500,
+                hz: 1_623_000_000,
+                state: crate::acars::assembly::State::Single,
+                text: "ACARS H1".into(),
+                body: "TEST PAYLOAD".into(),
+                ru: "Русский разбор".into(),
+            });
         }
         let mut view = View::default();
         let mut frame = |pointer: Option<(Pos2, bool)>| {
@@ -318,6 +435,18 @@ mod tests {
         let drawn = frame(None);
         assert!(!drawn.contains_key("_d"));
         assert!(drawn.contains_key("TEST PAYLOAD"));
+        assert!(drawn.contains_key("Русский разбор"));
+        let pos = drawn["Скрыть оригинал"];
+        frame(Some((pos, true)));
+        frame(Some((pos, false)));
+        let drawn = frame(None);
+        assert!(drawn.contains_key("Русский разбор"));
+        assert!(!drawn.contains_key("TEST PAYLOAD"));
+        let pos = drawn["Только собранные"];
+        frame(Some((pos, true)));
+        frame(Some((pos, false)));
+        let drawn = frame(None);
+        assert!(!drawn.contains_key("Русский разбор"));
     }
 
     #[test]

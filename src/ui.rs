@@ -803,7 +803,7 @@ impl Desk {
                         ui.checkbox(&mut s.export_network, "PPP и IPv4 · PCAP, адреса и HEX")
                             .on_hover_text("Только свои или разрешённые открытые данные. Сохраняет network.pcap до 64 МиБ. Включает адреса, порты и до 48 байт TCP/UDP в журнале протоколов.");
                         ui.checkbox(&mut s.export_sbd, "SBD и ACARS · PCAP, BIN и текст")
-                            .on_hover_text("Для своих или разрешённых данных. Сохраняет байты SBD и показывает проверенный текст ACARS. Адрес и текст попадут в protocols.jsonl, текст также в messages.txt и messages.csv. При повторе PCAP создаётся новая папка.");
+                            .on_hover_text("Для своих или разрешённых данных. Сохраняет байты SBD, собирает части ACARS и показывает русский разбор. В protocols.jsonl попадут адрес, текст и разбор, в messages.txt и messages.csv — исходные тексты и собранные сообщения. При повторе PCAP создаётся новая папка.");
                         if !s.messages&&(s.export_sbd||s.export_gdb||s.export_network){
                             ui.colored_label(DIM,"Для записи из эфира включите «Текст и данные».");
                         }
@@ -1170,7 +1170,7 @@ impl Desk {
                 }
                 if !data {
                     ui.checkbox(&mut self.only_acars_text,format!("Только ACARS с текстом ({})",t.acars_text_blocks))
-                        .on_hover_text("Последние 200 проверенных текстовых блоков ACARS. Служебные подтверждения не входят.");
+                        .on_hover_text("Последние 200 записей с русским разбором. Счётчик показывает число проверенных блоков.");
                 }
                 if data && self.sbd_source.is_none() && !self.only_sbd {
                     ui.separator();
@@ -1192,10 +1192,13 @@ impl Desk {
             if let Some(e) = &inbox.error {
                 ui.colored_label(RED, e);
             }
+            if !data && self.only_acars_text {
+                let snapshot=protocols::Readings::from(&*inbox);
+                self.protocols.readings(ui,snapshot);
+                return;
+            }
             let entries=if data && t.ppp_replayed>0 {
                 &inbox.events
-            } else if !data && self.only_acars_text {
-                &inbox.acars_text
             } else if !data {
                 &inbox.entries
             } else if self.only_sbd {
@@ -1208,8 +1211,6 @@ impl Desk {
                     DIM,
                     if t.ppp_replayed>0 {
                         "В network.pcap находятся сетевые кадры. Откройте «Протоколы» или «Данные»."
-                    }else if !data && self.only_acars_text {
-                        "Пока нет проверенных блоков ACARS с текстом. Служебные блоки _d не содержат текста."
                     }else if self.sbd_source.is_some() {
                         "Нет записей для этой вкладки"
                     }else if self.replay {

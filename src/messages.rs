@@ -3,6 +3,8 @@
 //! writer receives verified SMS segments with their original addresses.
 use crate::{demod::Burst, pager::Pager, sms::Sms};
 use serde::Serialize;
+mod aircraft;
+pub use aircraft::Reading;
 mod content;
 mod network;
 mod protocols;
@@ -23,6 +25,12 @@ pub struct Totals {
     pub ira_beams: u64,
     pub acars_blocks: u64,
     pub acars_text_blocks: u64,
+    pub acars_assembled: u64,
+    pub acars_pending: u64,
+    pub acars_incomplete: u64,
+    pub acars_duplicates: u64,
+    pub acars_gaps: u64,
+    pub acars_conflicts: u64,
     pub acars_pings: u64,
     pub acars_parity_failed: u64,
     pub ppp_frames: u64,
@@ -82,7 +90,7 @@ pub struct Inbox {
     pub stats: Totals,
     pub entries: VecDeque<Entry>,
     // Keep rare text blocks available after routine traffic fills the main log.
-    pub acars_text: VecDeque<Entry>,
+    pub acars_text: VecDeque<Reading>,
     pub error: Option<String>,
     pub data: VecDeque<Entry>,
     pub sbd_events: VecDeque<Entry>,
@@ -102,6 +110,7 @@ pub fn protocol_group(kind: &'static str) -> &'static str {
 pub type Shared = Arc<Mutex<Inbox>>;
 pub struct Collector {
     phone: Sms,
+    acars: crate::acars::assembly::Assembler,
     receiver: crate::sms::sbd::Receiver,
     export_sbd: bool,
     sbd_info: Option<serde_json::Value>,
@@ -184,6 +193,7 @@ impl Collector {
         shared.lock().unwrap().export_sbd = export_sbd;
         Self {
             phone: Sms::default(),
+            acars: Default::default(),
             receiver: Default::default(),
             export_sbd,
             sbd_info: None,
@@ -429,6 +439,7 @@ impl Collector {
         self.stats.ida_frames = self.phone.frames;
         self.stats.sbd_ida_lost = self.phone.lost_sbd_fragments(elapsed);
         self.receiver.expire(elapsed);
+        self.expire_acars(elapsed);
         self.stats.sbd = self.receiver.stats;
         self.stats.sms_parts = self.phone.parts;
         self.stats.ims_frames = self.pager.frames;

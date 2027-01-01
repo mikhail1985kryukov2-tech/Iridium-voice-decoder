@@ -3,6 +3,7 @@ mod acars;
 mod audio_fx;
 mod brand;
 mod broadcast;
+mod checksum;
 mod config;
 mod demod;
 mod diagnostics;

@@ -1,4 +1,4 @@
-"""Compare trusted 0.1.5 and 0.2.1 source checkouts on the same Windows runner.
+"""Compare trusted 0.1.5 and 0.2.2 source checkouts on the same Windows runner.
 
 python bench/compare.py --baseline ../baseline --candidate . --output benchmark.json
 
@@ -101,7 +101,7 @@ def main():
         root = Path(temp)
         apps = {
             "baseline": build(args.baseline.resolve(), root, "baseline", "0.1.5"),
-            "candidate": build(args.candidate.resolve(), root, "candidate", "0.2.1"),
+            "candidate": build(args.candidate.resolve(), root, "candidate", "0.2.2"),
         }
         pairs = []
         for n in range(args.rounds):
@@ -113,7 +113,7 @@ def main():
     summary = summarize(pairs)
     print(json.dumps(summary, indent=2))
     result = {
-        "baseline": "0.1.5", "candidate": "0.2.1",
+        "baseline": "0.1.5", "candidate": "0.2.2",
         "os": platform.platform(), "cpu": platform.processor(),
         "compiler": subprocess.check_output(["rustc", "-V"], text=True).strip(),
         "method": "Median elapsed ms per workload, one warmup, alternating process order. "
@@ -127,7 +127,7 @@ def main():
     if path := os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(path, "a", encoding="utf-8") as file:
             print("### Synthetic release benchmarks\n", result["method"], "\n", file=file)
-            print("|Workload|0.1.5 ms|0.2.1 ms|Time change|\n|---|---:|---:|---:|", file=file)
+            print("|Workload|0.1.5 ms|0.2.2 ms|Time change|\n|---|---:|---:|---:|", file=file)
             for name, row in summary.items():
                 delta = f"{row['time_change_pct']:+.2f}%" if name in SHARED else "New"
                 print(f"|{name}|{row.get('baseline_ms', '-')}|{row['candidate_ms']}|{delta}|", file=file)
