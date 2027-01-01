@@ -69,11 +69,67 @@ pub enum Record {
     Network([u8; 39], u64),
     Ppp(crate::ppp::Frame, u64),
     System(String),
+    Ida(crate::terminal::Position, &'static str),
+    Fragment(String),
 }
 #[derive(Deserialize)]
 struct Ida {
     crc_ok: bool,
     more: bool,
+    service: Option<String>,
+    rr_type: Option<u8>,
+    seq: Option<u8>,
+    bytes: Option<u8>,
+    position: Option<crate::terminal::Raw>,
+}
+
+impl Ida {
+    fn record(self) -> io::Result<Option<Record>> {
+        let (Some(seq @ 0..=7), Some(bytes @ 1..=20)) = (self.seq, self.bytes) else {
+            return Ok(None);
+        };
+        if !self.crc_ok {
+            return Ok(None);
+        }
+        let service = self.service.as_deref().unwrap_or_default();
+        if let Some(raw) = self.position {
+            use crate::terminal::Kind;
+            if self.more
+                || (raw.msg_type == Kind::Rr && self.rr_type.is_some_and(|t| t != 5))
+                || !matches!(
+                    (raw.msg_type, service),
+                    (Kind::Rr, "RR") | (Kind::Sbd, "SBD-ACCESS")
+                )
+            {
+                return Err(invalid("Некорректная запись координат IDA"));
+            }
+            let pos = raw
+                .position()
+                .ok_or_else(|| invalid("Недопустимый вектор XYZ в PCAP"))?;
+            return Ok(Some(Record::Ida(pos, "PCAP")));
+        }
+        let name = match service {
+            "RR" => self
+                .rr_type
+                .and_then(crate::sms::rr_caption)
+                .unwrap_or("RR · Управление радиоканалом"),
+            "SBD-ACCESS" => "7605 · Доступ SBD",
+            "SBD-HEADER" => "Заголовок SBD",
+            "CC" => "CC · Управление вызовом",
+            "MM" => "MM · Регистрация в сети",
+            "CP" | "CP-DATA" | "CP-CONT" => "Сигнализация SMS",
+            "CONT" => "Продолжение",
+            _ => "Кадр данных",
+        };
+        let tail = if self.more {
+            " · ожидается продолжение"
+        } else {
+            ""
+        };
+        Ok(Some(Record::Fragment(format!(
+            "PCAP · {name} · CRC OK по записи · seq {seq} · {bytes} Б{tail}"
+        ))))
+    }
 }
 
 fn json_body(mut buf: &[u8]) -> io::Result<Option<&[u8]>> {
@@ -139,6 +195,9 @@ pub fn read_pcap(
     only_sbd: bool,
     mut receive: impl FnMut(&Burst, Record),
 ) -> io::Result<(u64, u64)> {
+    if !only_sbd && super::is_xng(path) {
+        return super::xng::read(path, stop, receive);
+    }
     let file = File::open(path)?;
     let len = file.metadata()?.len();
     if !(24..=LIMIT as u64).contains(&len) {
@@ -229,6 +288,9 @@ pub fn read_pcap(
                 return Err(invalid("Неверное время PCAP"));
             }
             Record::Network(frame, sec as u64 * 1_000_000 + us as u64)
+        } else if let Some(ida) = row.details.ida {
+            let Some(r) = ida.record()? else { continue };
+            r
         } else {
             continue;
         };
@@ -252,7 +314,9 @@ pub fn read_pcap(
         return Err(invalid("В network.pcap нет кадров PPP"));
     }
     if count == 0 && !only_sbd {
-        return Err(invalid("В PCAP нет сохранённых байтов SBD, IIP или системных полей IRA/ITL. Меток частоты недостаточно."));
+        return Err(invalid(
+            "В PCAP нет сохранённых полей IDA, SBD, IIP или IRA/ITL. Меток частоты недостаточно.",
+        ));
     }
     if count == 0 {
         return Err(invalid(

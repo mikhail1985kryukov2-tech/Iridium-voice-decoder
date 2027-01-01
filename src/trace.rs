@@ -3,6 +3,7 @@
 //! SMS path accepts only verified, intact CP-DATA from the caller.
 use serde::Serialize;
 mod replay;
+mod xng;
 #[cfg(test)]
 pub use replay::read_sbd;
 pub use replay::{read_pcap, Record};
@@ -13,6 +14,7 @@ use std::{
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
+pub use xng::is_xng;
 
 const LIMIT: usize = 64 * 1024 * 1024;
 const SNAPLEN: usize = 65_535;

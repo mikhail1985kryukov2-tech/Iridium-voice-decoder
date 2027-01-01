@@ -4,6 +4,7 @@
 use crate::{demod::Burst, pager::Pager, sms::Sms};
 use serde::Serialize;
 mod aircraft;
+mod ida;
 pub use aircraft::Reading;
 mod content;
 mod network;
@@ -47,6 +48,8 @@ pub struct Totals {
     pub sms_signals: u64,
     pub ida_candidates: u64,
     pub ida_frames: u64,
+    pub ida_replayed: u64,
+    pub ida_positions: u64,
     pub sbd_ida_lost: u64,
     pub sbd_replayed: u64,
     #[serde(flatten)]
@@ -66,6 +69,7 @@ impl Totals {
         self.ibc_frames
             + self.itl_frames
             + self.ida_frames
+            + self.ida_replayed
             + self.ims_frames
             + self.ira_frames
             + self.isy_frames
@@ -96,6 +100,7 @@ pub struct Inbox {
     pub sbd_events: VecDeque<Entry>,
     pub events: VecDeque<Entry>,
     pub by_protocol: std::collections::BTreeMap<&'static str, VecDeque<Entry>>,
+    pub terminals: VecDeque<crate::terminal::Observation>,
     pub map: VecDeque<(u64, crate::demod::ring::Position)>,
 }
 pub fn protocol_group(kind: &'static str) -> &'static str {
@@ -117,6 +122,8 @@ pub struct Collector {
     sbd_pdu: Option<String>,
     pager: Pager,
     pub protocol_info: Option<serde_json::Value>,
+    pub export_positions: bool,
+    pub ida_position: Option<crate::terminal::Raw>,
     pub export_network: bool,
     pub export_gdb: bool,
     ppp: crate::ppp::Streams,
@@ -186,6 +193,9 @@ impl Collector {
         self.phone.fragment()
     }
 
+    pub fn rr_type(&self) -> Option<u8> {
+        self.phone.rr_type()
+    }
     pub fn service(&self) -> &'static str {
         self.phone.class().0
     }
@@ -200,6 +210,8 @@ impl Collector {
             sbd_pdu: None,
             pager: Pager::default(),
             protocol_info: None,
+            export_positions: false,
+            ida_position: None,
             export_network: false,
             export_gdb: false,
             ppp: Default::default(),
@@ -278,6 +290,7 @@ impl Collector {
     /// labels its final fragment instead of overlaying two annotations.
     pub fn push(&mut self, burst: &Burst, page: bool) -> Option<&'static str> {
         self.protocol_info = None;
+        self.ida_position = None;
         if page && burst.bits.len() == 888 && crate::demod::itl::has_header(burst.bits.as_bytes()) {
             let info = crate::demod::itl::decode(burst.bits.as_bytes())?;
             if !self.new_system_slot(burst) {
@@ -372,9 +385,6 @@ impl Collector {
             let sms = self.phone.ingest(burst);
             self.sbd_info = None;
             self.sbd_pdu = None;
-            if let Some(packet) = self.phone.sbd_packet.take() {
-                return Some(self.sbd_packet(burst, &packet));
-            }
             let mark = if self.phone.frames > frames {
                 if matches!(self.phone.class().0, "CP" | "CP-DATA" | "CP-CONT") {
                     self.stats.sms_signals += 1;
@@ -385,6 +395,15 @@ impl Collector {
                     if more {
                         detail.push_str(" · ожидается продолжение");
                     }
+                }
+                if let Some(pos) = self.phone.position.take() {
+                    self.position_event(burst, pos, "IDA");
+                    detail.push_str(" · координаты на карте IDA");
+                } else {
+                    self.ida_row(burst, detail.clone());
+                }
+                if let Some(packet) = self.phone.sbd_packet.take() {
+                    return Some(self.sbd_packet(burst, &packet));
                 }
                 self.data(burst, "IDA", detail, ",,,,,,,,".into());
                 Some(ida_label(self.phone.class().0))

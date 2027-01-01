@@ -35,3 +35,17 @@ SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
 CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+3. assets/water.dat and assets/places.json
+Made with Natural Earth. 1:10m coastlines, rivers and populated places,
+public domain. Place names use NAME_RU where available, otherwise NAME.
+https://www.naturalearthdata.com/about/terms-of-use/
+Rebuild with bench/make_map.py using the following Natural Earth ZIPs.
+SHA-256 of each input follows its URL.
+
+https://naturalearth.s3.amazonaws.com/10m_physical/ne_10m_coastline.zip
+bfa04cdbcbef07ef90dfca1dabb48062eca29900a113df0f389303e255484017
+https://naturalearth.s3.amazonaws.com/10m_cultural/ne_10m_populated_places.zip
+cd149186f03d2603e0410da399b980a4357d0ac32d3a2305a49ed3dffcc41d7b
+https://naturalearth.s3.amazonaws.com/10m_physical/ne_10m_rivers_lake_centerlines.zip
+ded71b01870855ccfe19b51f2ec14c9bb48fae23c0e9f3c11974d426433b5c38

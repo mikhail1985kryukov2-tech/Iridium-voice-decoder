@@ -104,6 +104,12 @@ impl Log {
         {
             if let Some((seq, more, len)) = inbox.fragment() {
                 details["ida"] = json!({"service":inbox.service(),"seq":seq,"more":more,"bytes":len,"crc_ok":true});
+                if let Some(code) = inbox.rr_type() {
+                    details["ida"]["rr_type"] = json!(code);
+                }
+                if let Some(raw) = inbox.ida_position.take() {
+                    details["ida"]["position"] = json!(raw);
+                }
                 inbox.add_sbd_details(&mut details);
                 delivery = inbox.take_delivery();
                 if delivery.is_some() {

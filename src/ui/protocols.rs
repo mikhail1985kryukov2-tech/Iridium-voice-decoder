@@ -1,5 +1,6 @@
-//! Session protocol log and an offline geographic view of checked IRA headers.
+//! Session protocol log and offline maps of IRA and IDA observations.
 use super::*;
+use crate::terminal::{Observation, RADIUS_KM};
 use crate::{demod::ring::Position, messages::Shared};
 use std::sync::OnceLock;
 type Land = Vec<Vec<[i16; 2]>>;
@@ -7,9 +8,18 @@ static LAND: OnceLock<Land> = OnceLock::new();
 const GOLD: Color32 = Color32::from_rgb(255, 195, 104);
 const ACARS_TEXT: &str = "ACARS-TEXT";
 
+#[derive(Default, PartialEq, Eq, Clone, Copy)]
+pub(super) enum Page {
+    #[default]
+    Log,
+    Ira,
+    Terminals,
+}
+
 #[derive(Default)]
 pub(super) struct View {
-    pub(super) map: bool,
+    pub(super) page: Page,
+    selection: Option<u64>,
     filter: &'static str,
     diagnostics: bool,
     joined_only: bool,
@@ -135,8 +145,13 @@ impl View {
     ) {
         let inbox = shared.lock().unwrap();
         let stats = inbox.stats;
-        let map: Vec<_> = if self.map {
+        let map: Vec<_> = if self.page == Page::Ira {
             inbox.map.iter().copied().collect()
+        } else {
+            Vec::new()
+        };
+        let fixes: Vec<_> = if self.page == Page::Terminals {
+            inbox.terminals.iter().copied().collect()
         } else {
             Vec::new()
         };
@@ -146,22 +161,44 @@ impl View {
         ui.scope_builder(UiBuilder::new().max_rect(r.shrink(8.)),|ui|{
             ui.set_clip_rect(r.shrink(4.));
             ui.horizontal_wrapped(|ui|{
-                ui.selectable_value(&mut self.map,false,"Журнал");
-                ui.selectable_value(&mut self.map,true,"Карта IRA");
+                let prev=self.page;
+                ui.selectable_value(&mut self.page,Page::Log,"Журнал");
+                ui.selectable_value(&mut self.page,Page::Ira,"Карта IRA");
+                ui.selectable_value(&mut self.page,Page::Terminals,format!("Терминалы IDA {}",stats.ida_positions))
+                    .on_hover_text("Число сообщений с координатами. На карте до 512 последних наблюдений, без идентификации абонентов.");
+                if self.page!=prev {self.zoom=0;self.center=Vec2::ZERO;self.selection=None;}
                 ui.separator();
-                if self.map {
-                    ui.colored_label(ACC,format!("Спутники {}",stats.ira_orbit)).on_hover_text("Количество сообщений о положении спутника");
-                    ui.colored_label(GOLD,format!("Лучи {}",stats.ira_beams)).on_hover_text("Количество сообщений о центре луча");
+                if self.page!=Page::Log {
+                    let mt=self.page==Page::Terminals;
+                    if mt {
+                        if self.selected(&fixes).is_none() {if let Some(obs)=fixes.last(){self.focus(obs);}}
+                    } else {
+                        ui.colored_label(ACC,format!("Спутники {}",stats.ira_orbit)).on_hover_text("Количество сообщений о положении спутника");
+                        ui.colored_label(GOLD,format!("Лучи {}",stats.ira_beams)).on_hover_text("Количество сообщений о центре луча");
+                    }
                     if ui.small_button("−").clicked(){self.zoom=self.zoom.saturating_sub(1)}
-                    if ui.small_button("+").clicked(){self.zoom=(self.zoom+1).min(5)}
+                    if ui.small_button("+").clicked(){self.zoom=(self.zoom+1).min(if mt{11}else{5})}
                     if ui.small_button("Мир").clicked(){self.zoom=0;self.center=Vec2::ZERO}
-                    if ui.add_enabled(!map.is_empty(),Button::new("К последней").small()).clicked(){
+                    if ui.add_enabled(!map.is_empty() || !fixes.is_empty(),Button::new("К последней").small()).clicked(){
                         if let Some((_,p))=map.last(){self.zoom=2;self.center=vec2(p.lon as f32,p.lat as f32)}
+                        if let Some(obs)=fixes.last(){self.focus(obs);}
+                    }
+                    if mt && fixes.len()>1 {
+                        let idx=self.selected(&fixes).unwrap_or(fixes.len()-1);
+                        let back=ui.add_enabled(idx>0,Button::new("←").small()).clicked();
+                        ui.label(format!("{}/{}",idx+1,fixes.len()));
+                        let next=ui.add_enabled(idx+1<fixes.len(),Button::new("→").small()).clicked();
+                        if back || next {
+                            let i=if back {idx-1} else {idx+1};
+
+                            self.focus(&fixes[i]);
+                        }
                     }
                 }else {
                     let p=stats;
                     for (n,title) in [
                         ("","Все".to_string()),
+                        ("IDA",format!("IDA {}",p.ida_frames+p.ida_replayed)),
                         ("ACARS",format!("ACARS {}",p.acars_blocks)),
                         (ACARS_TEXT,format!("Текст ACARS {}",p.acars_text_blocks)),
                         ("PPP",format!("PPP {} · IP {}",p.ppp_frames,p.ipv4)),
@@ -176,10 +213,15 @@ impl View {
                 }
             });
             if let Some(err)=error {ui.colored_label(RED,err);}
-            if self.map{
-                ui.colored_label(DIM,"Координаты из заголовков IRA · Наведите на точку для подробностей");
+            if self.page!=Page::Log {
+                if self.page==Page::Terminals {
+                    ui.colored_label(DIM,format!("WGS-84 · Радиус ≈ {RADIUS_KM} км по шагу XYZ · Фактическая погрешность неизвестна"))
+                        .on_hover_text("Оценка при отклонении до 4 км по каждой оси. Зум колёсиком, перемещение мышью. Нажмите точку, чтобы приблизить.");
+                } else {
+                    ui.colored_label(DIM,"Координаты из заголовков IRA · Наведите на точку для подробностей");
+                }
                 let zone=ui.available_rect_before_wrap();
-                if zone.height()>20.{self.draw(ui,zone,&map,ms)}
+                if zone.height()>20.{self.draw(ui,zone,&map,&fixes,ms)}
                 return;
             }
             if self.filter==ACARS_TEXT {
@@ -232,17 +274,42 @@ impl View {
         });
     }
 
-    fn draw(&mut self, ui: &mut Ui, area: Rect, points: &[(u64, Position)], now: u64) {
-        let response = ui.allocate_rect(area, Sense::drag());
+    fn selected(&self, fixes: &[Observation]) -> Option<usize> {
+        let n = self.selection?;
+        fixes.iter().position(|o| o.ordinal == n)
+    }
+    fn focus(&mut self, obs: &Observation) {
+        self.selection = Some(obs.ordinal);
+        self.center = vec2(obs.pos.lon as f32, obs.pos.lat as f32);
+        self.zoom = 9;
+    }
+
+    fn draw(
+        &mut self,
+        ui: &mut Ui,
+        area: Rect,
+        points: &[(u64, Position)],
+        fixes: &[Observation],
+        now: u64,
+    ) {
+        let mt = self.page == Page::Terminals;
+        let response = ui.allocate_rect(area, Sense::click_and_drag());
         if response.hovered() {
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
             if scroll.abs() > 1. {
-                self.zoom = (i32::from(self.zoom) + scroll.signum() as i32).clamp(0, 5) as u8;
+                self.zoom = (i32::from(self.zoom) + scroll.signum() as i32)
+                    .clamp(0, if mt { 11 } else { 5 }) as u8;
             }
         }
         let scale = (area.width() / 360.).min(area.height() / 180.) * (1u32 << self.zoom) as f32;
+        // Preserve the local east/north scale on the detailed terminal view.
+        let sx = if mt && self.zoom >= 5 {
+            scale * self.center.y.to_radians().cos().max(0.08)
+        } else {
+            scale
+        };
         if response.dragged() {
-            let d = response.drag_delta() / scale;
+            let d = response.drag_delta() / vec2(sx, scale);
             self.center += vec2(-d.x, d.y);
         }
         if self.zoom == 0 {
@@ -250,8 +317,9 @@ impl View {
         }
         self.center.y = self.center.y.clamp(-90., 90.);
         self.center.x = (self.center.x + 180.).rem_euclid(360.) - 180.;
+        let center = self.center;
         let project =
-            |x: f32, y: f32| area.center() + vec2(x - self.center.x, self.center.y - y) * scale;
+            |x: f32, y: f32| area.center() + vec2((x - center.x) * sx, (center.y - y) * scale);
         let painter = ui.painter_at(area);
         painter.rect_filled(area, 3., BASE);
         let grid = Stroke::new(0.65_f32, LINE);
@@ -269,33 +337,64 @@ impl View {
             if !area.intersects(world) {
                 continue;
             }
-            for k in (-180..=180).step_by(30) {
-                painter.line_segment(
-                    [
-                        project(wrap + k as f32, -90.),
-                        project(wrap + k as f32, 90.),
-                    ],
-                    grid,
-                );
+            let steps = |s: f32| {
+                [0.02, 0.05, 0.1, 0.2, 0.5, 1., 2., 5., 10., 15., 30.]
+                    .into_iter()
+                    .find(|v| mt && v * s >= 85.)
+                    .unwrap_or(30.)
+            };
+            let dx = steps(sx);
+            let dy = steps(scale);
+            let x0 = (center.x - wrap - area.width() / 2. / sx).max(-180.);
+            let x1 = (center.x - wrap + area.width() / 2. / sx).min(180.);
+            let y0 = (center.y - area.height() / 2. / scale).max(-90.);
+            let y1 = (center.y + area.height() / 2. / scale).min(90.);
+            for k in (x0 / dx).ceil() as i32..=(x1 / dx).floor() as i32 {
+                let x = k as f32 * dx;
+                let top = project(wrap + x, y1);
+                painter.line_segment([project(wrap + x, y0), top], grid);
+                if mt && self.zoom > 0 && top.x + 68. < area.right() && top.x > area.left() + 5. {
+                    painter.text(
+                        top + vec2(4., 4.),
+                        Align2::LEFT_TOP,
+                        format!("{x:.2}°"),
+                        FontId::monospace(11.),
+                        DIM,
+                    );
+                }
             }
-            for k in (-60..=60).step_by(30) {
-                painter.line_segment(
-                    [
-                        project(wrap - 180., k as f32),
-                        project(wrap + 180., k as f32),
-                    ],
-                    grid,
-                );
+            for k in (y0 / dy).ceil() as i32..=(y1 / dy).floor() as i32 {
+                let y = k as f32 * dy;
+                let left = project(wrap + x0, y);
+                painter.line_segment([left, project(wrap + x1, y)], grid);
+                if mt && self.zoom > 0 && left.x < area.left() + 1. {
+                    painter.text(
+                        left + vec2(4., -3.),
+                        Align2::LEFT_BOTTOM,
+                        format!("{y:.2}°"),
+                        FontId::monospace(11.),
+                        DIM,
+                    );
+                }
             }
-            for shore in land {
-                let v = shore
-                    .iter()
-                    .map(|[x, y]| project(wrap + *x as f32 / 100., *y as f32 / 100.))
-                    .collect();
-                painter.add(Shape::line(
-                    v,
-                    Stroke::new(1.0_f32, Color32::from_rgb(83, 126, 150)),
-                ));
+            if mt && self.zoom >= 5 {
+                geography::detail(
+                    &painter,
+                    Rect::from_min_max(pos2(x0, y0), pos2(x1, y1)),
+                    self.zoom,
+                    |x, y| project(wrap + x, y),
+                );
+            } else {
+                for shore in land {
+                    let v = shore
+                        .iter()
+                        .map(|[x, y]| project(wrap + *x as f32 / 100., *y as f32 / 100.))
+                        .collect();
+                    painter.add(Shape::line(
+                        v,
+                        Stroke::new(1.0_f32, Color32::from_rgb(83, 126, 150)),
+                    ));
+                }
             }
             let mut last = std::collections::BTreeMap::new();
             for &(t, p) in points {
@@ -333,6 +432,37 @@ impl View {
                 }
             }
         }
+        if mt {
+            if self.zoom >= 5 && center.y.abs() < 88. && !fixes.is_empty() {
+                let px_per_km = sx as f64 / crate::terminal::km_per_degree(center.y as f64);
+                if let Some(km) = [1, 2, 5, 10, 20, 50, 100, 200, 500]
+                    .into_iter()
+                    .find(|&n| f64::from(n) * px_per_km >= 45.)
+                {
+                    let end = area.right_bottom() - vec2(15., 36.);
+                    let start = end - vec2((f64::from(km) * px_per_km) as f32, 0.);
+                    painter.rect_filled(
+                        Rect::from_min_max(start - vec2(7., 23.), end + vec2(7., 6.)),
+                        3.,
+                        BASE.gamma_multiply(0.9),
+                    );
+                    let pen = Stroke::new(1.3_f32, TEXT);
+                    painter.line_segment([start, end], pen);
+                    for at in [start, end] {
+                        painter.line_segment([at, at - vec2(0., 5.)], pen);
+                    }
+                    painter.text(
+                        start.lerp(end, 0.5) - vec2(0., 11.),
+                        Align2::CENTER_CENTER,
+                        format!("{km} км"),
+                        FontId::proportional(11.),
+                        TEXT,
+                    );
+                }
+            }
+            self.terminals(&painter, area, fixes, &response, project, scale);
+            return;
+        }
         if let Some((t, p)) = nearest.or_else(|| points.last().copied()) {
             let title = format!(
                 "+{}   ID {} · луч {}   {}   {:.3}°, {:.3}°",
@@ -366,6 +496,87 @@ impl View {
                 TEXT,
             );
         }
+    }
+    fn terminals(
+        &mut self,
+        p: &Painter,
+        area: Rect,
+        fixes: &[Observation],
+        response: &Response,
+        project: impl Fn(f32, f32) -> Pos2,
+        scale: f32,
+    ) {
+        let Some(last) = fixes.len().checked_sub(1) else {
+            p.text(area.center(),Align2::CENTER_CENTER,
+                "Пока нет полных координат IDA.\nВключите «Текст и данные» или откройте XNG JSON/JSONL.\nДля повтора PCAP нужны сохранённые XYZ.",
+                FontId::proportional(14.),TEXT);
+            return;
+        };
+        let mut selected = self.selected(fixes).unwrap_or(last);
+        let mut nearest = None;
+        let mut d = 144.;
+        let mut visible = Vec::new();
+        for (i, obs) in fixes.iter().enumerate() {
+            let pos = obs.pos;
+            for wrap in [-360., 0., 360.] {
+                if self.zoom == 0 && wrap != 0. {
+                    continue;
+                }
+                let at = project(wrap + pos.lon as f32, pos.lat as f32);
+                if !area.contains(at) {
+                    continue;
+                }
+                visible.push((i, at));
+                if let Some(m) = response.hover_pos() {
+                    let r = m.distance_sq(at);
+                    if r < d || (r == d && i == selected) {
+                        d = r;
+                        nearest = Some(i);
+                    }
+                }
+            }
+        }
+        if let Some(i) = nearest {
+            selected = i;
+            if response.clicked() {
+                self.focus(&fixes[i]);
+            }
+        }
+        let current = fixes[selected];
+        // Draw the selected outline even when the centre moves just offscreen.
+        // An unwrapped polar ring may have vertices in the previous world.
+        if self.zoom > 0 && scale * 0.063 > 0.5 {
+            let ring: Vec<_> = current.pos.perimeter().collect();
+            for wrap in [-720., -360., 0., 360., 720.] {
+                let vertices = ring
+                    .iter()
+                    .map(|&(y, x)| project(wrap + x as f32, y as f32))
+                    .collect();
+                p.add(Shape::line(vertices, Stroke::new(1.7_f32, ACC)));
+            }
+        }
+        visible.sort_by_key(|(i, _)| *i == selected);
+        for (i, at) in visible {
+            let active = i == selected;
+            let color = if active { ACC } else { GOLD };
+            p.circle_filled(at, if active { 6. } else { 4.5 }, BASE);
+            p.circle_filled(at, if active { 4.5 } else { 3. }, color);
+        }
+        let strip =
+            Rect::from_min_size(area.left_bottom() - vec2(0., 24.), vec2(area.width(), 24.));
+        p.rect_filled(strip, 0., PANEL);
+        let pos = current.pos;
+        let title = format!(
+            "{} · {}   +{}.{:03}    {:.4}°, {:.4}°    {:.6} МГц",
+            current.source,
+            pos.raw.msg_type.code(),
+            time(current.ms),
+            current.ms % 1000,
+            pos.lat,
+            pos.lon,
+            current.hz as f64 / 1e6
+        );
+        text(p, strip.left_center() + vec2(6., 0.), title, 13., ACC);
     }
 }
 #[cfg(test)]
@@ -449,6 +660,69 @@ mod tests {
         assert!(!drawn.contains_key("Русский разбор"));
     }
 
+    #[test]
+    fn terminal_map_focus_zoom_and_rotation() {
+        use crate::terminal::{Kind, Raw};
+        let ctx = Context::default();
+        let shared = Shared::default();
+        let mut view = View {
+            page: Page::Terminals,
+            ..Default::default()
+        };
+        let add = |ordinal, x, y, z| {
+            let pos = Raw {
+                msg_type: Kind::Rr,
+                x,
+                y,
+                z,
+            }
+            .position()
+            .unwrap();
+            let mut inbox = shared.lock().unwrap();
+            inbox.terminals.push_back(Observation {
+                ordinal,
+                pos,
+                ms: 1000,
+                hz: 1_622_000_000,
+                source: "IDA",
+            });
+            inbox.stats.ida_positions += 1;
+        };
+        let draw = |view: &mut View| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(620., 300.))),
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    view.show(ui, ui.max_rect(), &shared, 0, None);
+                });
+            })
+            .shapes
+            .into_iter()
+            .filter_map(|s| match s.shape {
+                Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+        };
+        assert!(draw(&mut view).contains("Пока нет полных координат"));
+        add(1, 800, -800, 1120);
+        add(2, -1595, 0, 0);
+        let content = draw(&mut view);
+        assert!(content.contains("180.0000°") && content.contains("Радиус ≈ 7 км"));
+        assert_eq!((view.selection, view.zoom), (Some(2), 9));
+        add(3, 0, 0, 1589);
+        shared.lock().unwrap().terminals.pop_front();
+        assert!(draw(&mut view).contains("180.0000°"));
+        shared.lock().unwrap().terminals.pop_front();
+        assert!(draw(&mut view).contains("90.0000°"));
+        assert_eq!(view.selection, Some(3));
+        view.zoom = 0;
+        draw(&mut view);
+        assert_eq!(view.center, Vec2::ZERO);
+    }
     #[test]
     fn coast_data() {
         let map: super::Land =

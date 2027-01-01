@@ -20,6 +20,7 @@ mod presets;
 mod sdr;
 mod sms;
 mod spectrum;
+mod terminal;
 mod trace;
 mod traffic;
 mod ui;
@@ -86,10 +87,14 @@ fn launch() -> Result<(), String> {
                     }
                     cfg.export_network = false;
                     cfg.export_sbd = false;
+                    cfg.export_positions = false;
                     let only_sbd = mode == "--sbd-replay";
                     for opt in args.by_ref() {
                         if opt == "--export-sbd" && !cfg.export_sbd {
                             cfg.export_sbd = true
+                        } else if !only_sbd && opt == "--export-positions" && !cfg.export_positions
+                        {
+                            cfg.export_positions = true
                         } else if !only_sbd && opt == "--export-network" && !cfg.export_network {
                             cfg.export_network = true
                         } else {
@@ -164,6 +169,7 @@ fn launch() -> Result<(), String> {
         }
         cfg.export_network = false;
         cfg.export_sbd = false;
+        cfg.export_positions = false;
         return ui::open(cfg, Some(path), Some((source, mode == "--preview-map")));
     }
     let preview = if mode == "--preview" {

@@ -181,6 +181,7 @@ fn run(
             let dir = m.open_directory(root)?;
             let mut inbox = Collector::new(&dir, m.inbox.clone(), cfg.export_sbd);
             inbox.export_network = cfg.export_network;
+            inbox.export_positions = cfg.export_positions;
             for (time, hz, packet) in packets {
                 if m.stop.load(Ordering::Acquire) {
                     break;
@@ -194,6 +195,10 @@ fn run(
                 use crate::trace::Record;
                 match packet {
                     Record::Sbd(pdu) => inbox.replay_packet(&b, &pdu),
+                    Record::Fragment(text) => inbox.replay_fragment(&b, text),
+                    Record::Ida(pos, source) => {
+                        inbox.replay_position(&b, pos, source);
+                    }
                     Record::Ppp(frame, stamp) => inbox.replay_ppp(&b, frame, stamp),
                     Record::Network(frame, stamp) => {
                         inbox.epoch_us = stamp.saturating_sub((time * 1e6).round() as u64);
@@ -218,7 +223,13 @@ fn run(
                 dir,
                 Vec::new(),
                 warning,
-                String::from(if only_sbd { "sbd-pcap" } else { "pcap" }),
+                String::from(if only_sbd {
+                    "sbd-pcap"
+                } else if crate::trace::is_xng(&file) {
+                    "xng"
+                } else {
+                    "pcap"
+                }),
                 None,
             )
         }
@@ -263,16 +274,17 @@ fn run(
             .map_err(|e| format!("{e} · {}", dir.display()))?
     };
     let (wav_seconds, excerpt) = combine(&dir, &clips)?;
-    let radio = !matches!(kind.as_str(), "rdv" | "sbd-pcap" | "pcap");
-    let messages = if (cfg.messages && radio) || matches!(kind.as_str(), "sbd-pcap" | "pcap") {
-        let inbox = m.inbox.lock().unwrap();
-        if let Some(err) = &inbox.error {
-            warning = Some(warning.map_or_else(|| err.clone(), |w| format!("{w} {err}")));
-        }
-        Some(inbox.stats)
-    } else {
-        None
-    };
+    let radio = !matches!(kind.as_str(), "rdv" | "sbd-pcap" | "pcap" | "xng");
+    let messages =
+        if (cfg.messages && radio) || matches!(kind.as_str(), "sbd-pcap" | "pcap" | "xng") {
+            let inbox = m.inbox.lock().unwrap();
+            if let Some(err) = &inbox.error {
+                warning = Some(warning.map_or_else(|| err.clone(), |w| format!("{w} {err}")));
+            }
+            Some(inbox.stats)
+        } else {
+            None
+        };
     let output = Output {
         dir: dir.clone(),
         messages,
@@ -397,6 +409,7 @@ fn capture(
     let mut messages = text_enabled.then(|| Collector::new(dir, m.inbox.clone(), cfg.export_sbd));
     if let Some(inbox) = messages.as_mut() {
         inbox.export_network = cfg.export_network;
+        inbox.export_positions = cfg.export_positions;
         inbox.export_gdb = cfg.export_gdb;
     }
     let mut log = text_enabled.then(|| crate::monitor::Log::new(dir, m.inbox.clone()));

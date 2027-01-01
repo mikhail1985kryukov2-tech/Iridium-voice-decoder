@@ -5,6 +5,7 @@ use crate::{
     spectrum::{Row, N},
 };
 use eframe::egui::{self, *};
+mod geography;
 mod overlay;
 mod panel;
 mod protocols;
@@ -111,7 +112,7 @@ fn open_wireshark(path: &Path) -> Result<(), String> {
 }
 
 fn packets_dialog() -> Option<PathBuf> {
-    file_dialog("Iridium · WAV, RDV и PCAP\0*.wav;*.rdv;*.pcap\0")
+    file_dialog("Iridium · WAV, RDV, PCAP и XNG\0*.wav;*.rdv;*.pcap;*.json;*.jsonl;*.ndjson\0")
 }
 fn wav_dialog() -> Option<PathBuf> {
     file_dialog("WAV · моно 8 кГц\0*.wav\0")
@@ -220,7 +221,9 @@ pub fn open(
                     .display()
                     .to_string();
                 desk.begin(Source::Pcap(file, false));
-                desk.protocols.map = map;
+                if map && !desk.xng() {
+                    desk.protocols.page = protocols::Page::Ira;
+                }
             }
             Ok(Box::new(desk))
         }),
@@ -588,15 +591,15 @@ impl Desk {
             play(None);
             self.error.clear();
             self.studio.open(f);
-        } else if f
-            .extension()
-            .is_some_and(|s| s.eq_ignore_ascii_case("pcap"))
+        } else if crate::trace::is_xng(&f)
+            || f.extension()
+                .is_some_and(|s| s.eq_ignore_ascii_case("pcap"))
         {
             self.begin(Source::Pcap(f, false));
         } else if f.extension().is_some_and(|s| s.eq_ignore_ascii_case("rdv")) {
             self.begin(Source::Replay(f));
         } else {
-            self.error = "Выберите WAV, RDV, bursts.pcap или network.pcap".into();
+            self.error = "Выберите WAV, RDV, PCAP или XNG JSON/JSONL".into();
         }
     }
 
@@ -612,6 +615,9 @@ impl Desk {
         } else {
             None
         };
+        if self.xng() {
+            self.protocols.page = protocols::Page::Terminals;
+        }
         self.replay = !matches!(source, Source::Radio(_));
         self.error.clear();
         self.output = None;
@@ -804,14 +810,16 @@ impl Desk {
                             .on_hover_text("Только свои или разрешённые открытые данные. Сохраняет network.pcap до 64 МиБ. Включает адреса, порты и до 48 байт TCP/UDP в журнале протоколов.");
                         ui.checkbox(&mut s.export_sbd, "SBD и ACARS · PCAP, BIN и текст")
                             .on_hover_text("Для своих или разрешённых данных. Сохраняет байты SBD, собирает части ACARS и показывает русский разбор. В protocols.jsonl попадут адрес, текст и разбор, в messages.txt и messages.csv — исходные тексты и собранные сообщения. При повторе PCAP создаётся новая папка.");
-                        if !s.messages&&(s.export_sbd||s.export_gdb||s.export_network){
+                        ui.checkbox(&mut s.export_positions, "IDA · сохранять координаты в PCAP и JSONL")
+                            .on_hover_text("Для своих или разрешённых данных. Карта работает и без записи координат. При записи XYZ попадают в bursts.pcap, XYZ и WGS-84 в protocols.jsonl.");
+                        if !s.messages&&(s.export_sbd||s.export_gdb||s.export_network||s.export_positions){
                             ui.colored_label(DIM,"Для записи из эфира включите «Текст и данные».");
                         }
                         }
                     });
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if ui.button("Открыть RDV или PCAP").clicked() {
+                    if ui.button("Открыть RDV, PCAP или XNG").clicked() {
                         import = true;
                         apply = true;
                     }
@@ -865,9 +873,13 @@ impl Desk {
             .or_else(|| Some(Path::new(self.cfg.output.trim())))
     }
 
+    fn xng(&self) -> bool {
+        self.sbd_source.as_deref().is_some_and(crate::trace::is_xng)
+    }
+
     fn session_pcap(&self) -> Option<PathBuf> {
         if let Some(path) = &self.sbd_source {
-            return Some(path.clone());
+            return (!self.xng()).then(|| path.clone());
         }
         // Never pick up an unrelated capture from the default output folder.
         if self.replay || (self.job.is_none() && self.output.is_none() && self.last_dir.is_none()) {
@@ -937,6 +949,8 @@ impl Desk {
                         note = format!("{} МГц", mhz(e.freq as f64 / 1e6));
                     }
                 }
+            } else if result.source == "xng" {
+                note = "Позиции XNG".into();
             } else if matches!(result.source.as_str(), "sbd-pcap" | "pcap") {
                 note = "Повтор PCAP".into();
             } else if let Some(t) = result.messages.filter(|t| t.data() > 0) {
@@ -954,6 +968,8 @@ impl Desk {
         if let Some(j) = &self.job {
             note = if j.meter.packets_only.load(Ordering::Acquire) {
                 format!("{} · нет кодека", rdv_size(self.packets))
+            } else if self.xng() {
+                "Импорт XNG".into()
             } else if self.sbd_source.is_some() {
                 "Повтор PCAP".into()
             } else if self.replay {
@@ -999,7 +1015,9 @@ impl Desk {
         }
         let mut cursor = x;
         let out = self.output.as_ref();
-        let radio = if self.sbd_source.is_some() {
+        let radio = if self.xng() {
+            ("XNG", self.bursts, TEXT, "Позиции из JSON или JSONL")
+        } else if self.sbd_source.is_some() {
             (
                 "PCAP",
                 self.bursts,
@@ -1016,8 +1034,14 @@ impl Desk {
         } else {
             ("Посылки", self.bursts, TEXT, "Радиопосылки без повторов")
         };
-        let voc = if self.sbd_source.is_some() && self.inbox.lock().unwrap().stats.ppp_replayed > 0
-        {
+        let voc = if self.xng() {
+            (
+                "IDA",
+                self.inbox.lock().unwrap().stats.ida_positions,
+                ACC,
+                "Проверенные позиции из XNG",
+            )
+        } else if self.sbd_source.is_some() && self.inbox.lock().unwrap().stats.ppp_replayed > 0 {
             (
                 "IPv4",
                 self.inbox.lock().unwrap().stats.ipv4,
@@ -1117,6 +1141,7 @@ impl Desk {
     }
 
     fn inbox_view(&mut self, ui: &mut Ui, r: Rect) {
+        let xng = self.xng();
         let pcap = self.session_pcap().filter(|path| pcap_ready(path));
         let mut open = false;
         let inbox = self.inbox.lock().unwrap();
@@ -1129,6 +1154,8 @@ impl Desk {
             ui.horizontal_wrapped(|ui| {
                 if t.ppp_replayed>0 {
                     ui.colored_label(ACC,format!("Кадров PPP {} · IPv4 {} · см. Протоколы → PPP",t.ppp_replayed,t.ipv4));
+                }else if xng {
+                    ui.colored_label(ACC,format!("XNG · позиций {} · см. Протоколы → Терминалы IDA", t.ida_positions));
                 }else if self.sbd_source.is_some() && !data{
                     ui.colored_label(ACC,format!("Пакетов SBD  {}    Составных сообщений  {}",t.sbd_replayed,t.sbd.sbd_multi));
                     ui.colored_label(DIM,if inbox.export_sbd {"Экспорт BIN"} else {"Без экспорта BIN"});
@@ -1140,7 +1167,7 @@ impl Desk {
                             s.sbd_headers,s.sbd_access,s.sbd_orphans,s.sbd_conflicts,s.sbd_invalid));
                     }else{for (name, value) in [
                         ("IBC", t.ibc_frames), ("IRA", t.ira_frames), ("ISY", t.isy_frames),
-                        ("IIP", t.iip_frames), ("IDA", t.ida_frames), ("IMS", t.ims_frames),
+                        ("IIP", t.iip_frames), ("IDA", t.ida_frames+t.ida_replayed), ("IMS", t.ims_frames),
                         ("ITL", t.itl_frames),
                     ] {
                         ui.colored_label(DIM, format!("{name}  {value}"));
@@ -1155,6 +1182,10 @@ impl Desk {
             ui.horizontal_wrapped(|ui| {
                 if t.ppp_replayed>0 {
                     ui.colored_label(DIM,format!("LCP {} · IPCP {} · время от первого пакета в файле",t.ppp_lcp,t.ppp_ipcp));
+                    return;
+                }
+                if xng {
+                    ui.colored_label(DIM,"Время от первой позиции XNG · координаты пересчитаны из XYZ.");
                     return;
                 }
                 let button = ui.add_enabled(pcap.is_some(), Button::new("Wireshark").small());
@@ -1197,7 +1228,7 @@ impl Desk {
                 self.protocols.readings(ui,snapshot);
                 return;
             }
-            let entries=if data && t.ppp_replayed>0 {
+            let entries=if xng || (data && t.ppp_replayed>0) {
                 &inbox.events
             } else if !data {
                 &inbox.entries

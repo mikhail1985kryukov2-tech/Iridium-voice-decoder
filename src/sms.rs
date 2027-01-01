@@ -5,6 +5,7 @@ use crate::demod::Burst;
 use std::{collections::hash_map::RandomState, hash::BuildHasher};
 
 mod ida;
+pub(crate) use ida::rr_caption;
 pub(crate) mod sbd;
 
 #[cfg(test)]
@@ -15,6 +16,7 @@ pub struct Sms {
     pub frames: u64,
     pub parts: u64,
     pub sbd_packet: Option<Vec<u8>>,
+    pub position: Option<crate::terminal::Position>,
     link: ida::Link,
     hashes: RandomState,
     pending: Vec<Pending>,
@@ -48,6 +50,9 @@ impl Sms {
         }
         self.link.sbd_lost
     }
+    pub fn rr_type(&self) -> Option<u8> {
+        self.link.rr_type
+    }
     pub fn class(&self) -> (&'static str, &'static str) {
         self.link.class
     }
@@ -64,9 +69,14 @@ impl Sms {
     pub fn ingest(&mut self, burst: &Burst) -> Option<String> {
         self.delivery = None;
         self.sbd_packet = None;
+        self.position = None;
         let frame = self.link.read(burst)?;
         self.frames += 1;
         let packet = self.link.append(burst, frame)?;
+        self.position = crate::terminal::Raw::downlink(&packet).and_then(|p| p.position());
+        if packet.first() == Some(&6) {
+            return None;
+        }
         if packet.first() == Some(&0x76) {
             self.sbd_packet = Some(packet);
             return None;

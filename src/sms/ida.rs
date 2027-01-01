@@ -8,6 +8,7 @@ pub(super) struct Link {
     pub sbd_lost: u64,
     pub class: (&'static str, &'static str),
     pub(super) fragment: Option<(u8, bool, usize)>,
+    pub(super) rr_type: Option<u8>,
     seen: Vec<(f64, u64)>,
     chains: Vec<Chain>,
 }
@@ -15,9 +16,15 @@ pub(super) struct Link {
 // destination, transaction identifier or payload is kept in this label.
 fn category(data: &[u8]) -> (&'static str, &'static str) {
     match data {
-        [0x76, 5, ..] => ("SBD-ACCESS", "Управление доступом SBD"),
+        [0x76, 5, ..] => ("SBD-ACCESS", "7605 · Управление доступом SBD"),
         [0x76, 8..=10, ..] => ("SBD-HEADER", "Заголовок SBD"),
-        [0x06, 5 | 7 | 0x3a | 0x3b, ..] => ("RR", "Управление радиоканалом"),
+        [0x06, 5, ..] => ("RR", "0605 · Системная информация RR"),
+        [0x06, 7, ..] => ("RR", "0607 · Системная информация RR"),
+        [0x06, 0x3a, ..] => ("RR", "063A · Отказ в назначении канала (RR)"),
+        [0x06, 0x3b, ..] => ("RR", "063B · Дополнительное назначение канала (RR)"),
+        [0x06, 0x35, ..] => ("RR", "0635 · Освобождение канала (RR)"),
+        [0x06, 0x3f, ..] => ("RR", "063F · Назначение канала (RR)"),
+        [0x06, 0x21 | 0x22 | 0x24, ..] => ("RR", "Вызов терминала (RR)"),
         [0x05, 2 | 4 | 8 | 0x12 | 0x14 | 0x18..=0x1b | 0x21 | 0x22 | 0x24, ..] => {
             ("MM", "Регистрация и обслуживание сети")
         }
@@ -28,6 +35,11 @@ fn category(data: &[u8]) -> (&'static str, &'static str) {
         }
         _ => ("", "Кадр данных"),
     }
+}
+
+pub(crate) fn rr_caption(code: u8) -> Option<&'static str> {
+    let (service, title) = category(&[6, code]);
+    (service == "RR").then_some(title)
 }
 
 struct Chain {
@@ -56,6 +68,7 @@ impl Link {
 
     pub(super) fn read(&mut self, b: &Burst) -> Option<Frame> {
         self.fragment = None;
+        self.rr_type = None;
         self.class = ("", "Кадр данных");
         let bits = packet::raw_payload(b, 2)?;
         self.headers += 1;
@@ -84,6 +97,9 @@ impl Link {
                 c.last = b.time;
                 c.hz = b.hz;
                 self.class = category(&f.data);
+                if self.class.0 == "RR" {
+                    self.rr_type = f.data.get(1).copied();
+                }
                 return None;
             }
         }
@@ -119,9 +135,16 @@ impl Link {
         if first.is_some() && matches!(data.as_slice(), [v, 1, ..] if v & 15 == 9) {
             self.class = ("CP-CONT", "Продолжение SMS · CP-DATA");
         }
-        // Keep only SMS-DELIVER and downlink SBD. For SBD the actual
-        // segment length is checked after the final IDA fragment.
+        if first.is_some() && matches!(data.as_slice(), [6, 5, ..] | [0x76, 5, ..]) {
+            self.class = category(&data);
+        }
+        if self.class.0 == "RR" {
+            self.rr_type = data.get(1).copied();
+        }
+        // 0605 positions span three normal slots, including the final
+        // two bytes. Never extract from a partial chain or zero-fill a gap.
         let length = match data[0] {
+            6 if data.get(1).is_none_or(|&b| b == 5) && data.len() <= 60 => None,
             0x76 if data.get(1).is_none_or(|x| matches!(x, 5 | 8..=10)) && data.len() <= 267 => {
                 None
             }
@@ -134,7 +157,7 @@ impl Link {
             _ => return None,
         };
         if !f.more {
-            if data[0] != 0x76 {
+            if data[0] & 15 == 9 {
                 let expected = length?;
                 let pad = data.get(expected..)?;
                 // A fixed-width final IDA block can contain zero padding

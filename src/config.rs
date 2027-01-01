@@ -67,6 +67,7 @@ pub struct Settings {
     pub packets: bool,
     pub messages: bool,
     pub doppler: bool,
+    pub export_positions: bool,
     pub export_sbd: bool,
     pub export_network: bool,
     pub export_gdb: bool,
@@ -88,6 +89,7 @@ impl Default for Settings {
             packets: true,
             messages: false,
             doppler: true,
+            export_positions: false,
             export_sbd: false,
             export_network: false,
             export_gdb: false,
@@ -292,7 +294,7 @@ mod tests {
         assert!(cfg.packets);
         assert!(cfg.doppler);
         assert!(!cfg.messages);
-        assert!(!cfg.export_sbd && !cfg.export_network && !cfg.export_gdb);
+        assert!(!cfg.export_positions && !cfg.export_sbd && !cfg.export_network && !cfg.export_gdb);
     }
     #[test]
     fn doppler_opt_out_survives_reload() {

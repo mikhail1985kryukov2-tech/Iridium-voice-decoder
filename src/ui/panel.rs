@@ -238,7 +238,9 @@ impl Desk {
         let duration = button(x + 94., 78.);
         let timer = format!("{} мин", self.cfg.minutes);
         if running {
-            let v = if self.sbd_source.is_some() {
+            let v = if self.xng() {
+                "XNG"
+            } else if self.sbd_source.is_some() {
                 "PCAP"
             } else if self.replay {
                 "RDV"
@@ -284,7 +286,9 @@ impl Desk {
             if capture { ACC } else { TEXT },
         );
         p.vline(x + 268., y - 8.0..=y + 8., Stroke::new(1.0_f32, LINE));
-        let device = if self.sbd_source.is_some() && self.pane != Pane::Spectrum {
+        let device = if self.xng() && self.pane != Pane::Spectrum {
+            "XNG"
+        } else if self.sbd_source.is_some() && self.pane != Pane::Spectrum {
             "PCAP"
         } else if self.replay && self.pane != Pane::Spectrum {
             "RDV"
