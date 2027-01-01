@@ -69,7 +69,12 @@ struct Group {
 #[derive(Default)]
 pub struct Groups(VecDeque<Group>);
 pub enum Event {
-    Part,
+    Part {
+        index: u8,
+        total: u8,
+        received: usize,
+        bytes: usize,
+    },
     Complete(Vec<u8>),
     Repeat,
     Invalid,
@@ -128,7 +133,12 @@ impl Group {
         }
         *slot = Some(body.to_vec());
         if parts.iter().any(Option::is_none) {
-            return Event::Part;
+            return Event::Part {
+                index: seq + 1,
+                total: self.count,
+                received: parts.iter().flatten().count(),
+                bytes: body.len(),
+            };
         }
         let bytes: Vec<_> = parts.iter().flatten().flatten().copied().collect();
         self.parts = None;
@@ -181,7 +191,15 @@ mod tests {
             count: 2,
             parts: Some(vec![None; 2]),
         };
-        assert!(matches!(g.put(1, &[7, 0, 0]), Event::Part));
+        assert!(matches!(
+            g.put(1, &[7, 0, 0]),
+            Event::Part {
+                index: 2,
+                total: 2,
+                received: 1,
+                bytes: 3
+            }
+        ));
         assert!(matches!(g.put(1, &[7, 0, 0]), Event::Repeat));
         assert!(matches!(g.put(0,&[2,1]),Event::Complete(b) if b==[7]));
         assert!(matches!(g.put(0, &[2, 1]), Event::Repeat));

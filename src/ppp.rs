@@ -5,6 +5,9 @@ use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::path::Path;
 const MAX: usize = 8192;
+pub const PCAP_HEADER: [u8; 24] = [
+    212, 195, 178, 161, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 9, 0, 0, 0,
+];
 
 #[derive(Default)]
 struct Stream {
@@ -18,6 +21,7 @@ struct Stream {
 pub struct Streams(VecDeque<Stream>);
 #[derive(Debug)]
 pub struct Frame {
+    pub protocol: u16,
     pub kind: &'static str,
     pub size: usize,
     pub transport: Option<&'static str>,
@@ -63,7 +67,19 @@ fn parse(bytes: &[u8]) -> Option<Frame> {
     if bytes.len() < 4 || reflected(bytes, 0xffff) != 0xf0b8 {
         return None;
     }
-    let raw = &bytes[..bytes.len() - 2];
+    parse_body(&bytes[..bytes.len() - 2])
+}
+
+/// IVD stores normalized PPP frames without FCS or radio metadata.
+pub fn from_capture(raw: &[u8]) -> Option<Frame> {
+    if raw.len() > MAX + 1 || !raw.starts_with(&[255, 3]) {
+        return None;
+    }
+    let f = parse_body(raw)?;
+    (f.packet.as_deref() == Some(raw)).then_some(f)
+}
+
+fn parse_body(raw: &[u8]) -> Option<Frame> {
     let p = raw.strip_prefix(&[255, 3]).unwrap_or(raw);
     let (proto, body) = if p.first()? & 1 != 0 {
         (p[0] as usize, &p[1..])
@@ -88,6 +104,7 @@ fn parse(bytes: &[u8]) -> Option<Frame> {
         frame
     });
     Some(Frame {
+        protocol: proto as u16,
         kind,
         size: body.len(),
         transport,
@@ -182,9 +199,7 @@ pub fn export(dir: &Path, us: u64, bytes: &[u8]) -> io::Result<()> {
         .open(dir.join("network.pcap"))?;
     let len = file.metadata()?.len();
     if len == 0 {
-        file.write_all(&[
-            212, 195, 178, 161, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 9, 0, 0, 0,
-        ])?;
+        file.write_all(&PCAP_HEADER)?;
     }
     if len + bytes.len() as u64 + 16 > 64 * 1024 * 1024 {
         return Err(io::Error::other("Достигнут предел 64 МиБ"));

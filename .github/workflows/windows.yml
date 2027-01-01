@@ -47,7 +47,7 @@ jobs:
         run: |
           python bench/package.py
           if ($LASTEXITCODE) { exit 1 }
-          python -m zipfile -e dist/Iridium-voice-decoder-v0.2.1-live.3-windows-x64.zip portable
+          python -m zipfile -e dist/Iridium-voice-decoder-v0.2.1-windows-x64.zip portable
           if ($LASTEXITCODE) { exit 1 }
           $exe = Get-FileHash 'portable/Iridium voice decoder.exe' -Algorithm SHA256
           if ($exe.Hash -ne (Get-FileHash 'Iridium voice decoder.exe').Hash) { throw 'Binary mismatch' }
@@ -55,6 +55,6 @@ jobs:
           Write-Host "Portable EXE SHA256 $($exe.Hash)"
       - uses: actions/upload-artifact@v6
         with:
-          name: Iridium-voice-decoder-v0.2.1-live.3-windows-x64
+          name: Iridium-voice-decoder-v0.2.1-windows-x64
           if-no-files-found: error
           path: portable/

@@ -10,12 +10,29 @@ pub fn root() -> PathBuf {
     envpath("LOCALAPPDATA").join("IridiumVoiceDecoder")
 }
 fn settings_path() -> PathBuf {
-    let file = if env!("CARGO_PKG_VERSION_PRE").is_empty() {
-        "settings.json"
-    } else {
-        "settings-live-bands.json"
-    };
-    root().join(file)
+    root().join("settings-021.json")
+}
+
+// Keep rollback profiles intact. When both releases were used, migrate the
+// most recently saved profile, including its explicit export choices.
+fn read_settings(dir: &Path) -> Option<Vec<u8>> {
+    let current = dir.join("settings-021.json");
+    if current.exists() {
+        return std::fs::read(current).ok();
+    }
+    let previous = [
+        "settings.json",
+        "settings-live-bands.json",
+        "settings-live-doppler.json",
+        "settings-dev.json",
+    ];
+    let file = previous
+        .iter()
+        .map(|name| dir.join(name))
+        .filter_map(|path| Some((path.metadata().ok()?.modified().ok()?, path)))
+        .max_by_key(|(time, _)| *time)?
+        .1;
+    std::fs::read(file).ok()
 }
 fn directory() -> PathBuf {
     let places = [
@@ -88,16 +105,7 @@ impl Default for Settings {
 }
 impl Settings {
     pub fn load() -> Self {
-        let mut s: Self = std::fs::read(settings_path())
-            .or_else(|e| {
-                if env!("CARGO_PKG_VERSION_PRE").is_empty() {
-                    return Err(e);
-                }
-                std::fs::read(root().join("settings-live-doppler.json"))
-                    .or_else(|_| std::fs::read(root().join("settings-dev.json")))
-                    .or_else(|_| std::fs::read(root().join("settings.json")))
-            })
-            .ok()
+        let mut s: Self = read_settings(&root())
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
         s.driver = s.driver.min(2);
@@ -249,6 +257,28 @@ fn timestamp() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn release_migrates_the_last_saved_profile_without_overwriting_it() {
+        let dir = std::env::temp_dir().join(format!("ivd-profiles-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        assert!(read_settings(&dir).is_none());
+        let stable = dir.join("settings.json");
+        let live = dir.join("settings-live-bands.json");
+        std::fs::write(&stable, br#"{"messages":false}"#).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&stable)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60))
+            .unwrap();
+        std::fs::write(&live, br#"{"messages":true,"export_sbd":true}"#).unwrap();
+        let cfg: Settings = serde_json::from_slice(&read_settings(&dir).unwrap()).unwrap();
+        assert!(cfg.messages && cfg.export_sbd && !cfg.export_network);
+        std::fs::write(dir.join("settings-021.json"), b"{}").unwrap();
+        assert_eq!(read_settings(&dir).unwrap(), b"{}");
+        assert_eq!(std::fs::read(stable).unwrap(), br#"{"messages":false}"#);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn legacy_settings_keep_tuning_and_require_opt_in_for_data() {
         let cfg: Settings = serde_json::from_str(

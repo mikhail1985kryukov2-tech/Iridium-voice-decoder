@@ -7,7 +7,7 @@ use crate::{
 use serde_json::Value;
 use std::{fmt::Write as _, fs, io, io::Write as _, path::Path};
 
-fn text_preview(body: &[u8]) -> Option<&str> {
+pub(super) fn text_preview(body: &[u8]) -> Option<&str> {
     let text = std::str::from_utf8(body).ok()?;
     if text.trim().is_empty()
         || text.chars().any(|c| {
@@ -82,13 +82,6 @@ impl Collector {
                         self.shared.lock().unwrap().error = Some(format!("Файл SBD · {err}"))
                     }
                 }
-                if let Some(s) = text_preview(body) {
-                    text.push_str("\nUTF-8 · ");
-                    text.extend(s.chars().take(500));
-                    if s.chars().count() > 500 {
-                        text.push('…');
-                    }
-                }
             }
             if let Some(block) = crate::acars::decode(body) {
                 is_acars = block.parity_errors == 0;
@@ -96,6 +89,22 @@ impl Collector {
                 acars_header = summary.lines().next().map(str::to_owned);
                 text.push_str(" · ");
                 text.push_str(&summary);
+            } else {
+                let mut fields =
+                    serde_json::json!({"bytes":body.len(),"segments":e.total,"complete":true});
+                if self.export_sbd {
+                    if !file.is_empty() {
+                        fields["file"] = Value::String(file.clone());
+                    }
+                    if body.starts_with(&[1]) && body.ends_with(&[127]) {
+                        text.push_str(" · блок ACARS не подтверждён");
+                    } else {
+                        self.body_preview(burst, "SBD", body, &mut text, &mut fields);
+                    }
+                } else {
+                    text.push_str(" · экспорт SBD отключён");
+                }
+                self.record_event(burst, "SBD", text.clone(), &fields);
             }
             let mut inbox = self.shared.lock().unwrap();
             if inbox.entries.len() >= 200 {
@@ -227,7 +236,9 @@ mod tests {
                 .lines()
                 .map(|l| serde_json::from_str(l).unwrap())
                 .collect();
-            assert_eq!(records.len(), 5);
+            assert_eq!(records.len(), 6);
+            assert_eq!(records[5]["type"], "SBD");
+            assert!(records[5]["fields"].get("hex_preview").is_none());
             assert_eq!(records[3]["type"], "ACARS?");
             for i in [0, 3, 4] {
                 assert!(records[i]["fields"].get("text").is_none());

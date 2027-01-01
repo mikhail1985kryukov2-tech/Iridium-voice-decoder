@@ -5,26 +5,15 @@ use std::sync::OnceLock;
 type Land = Vec<Vec<[i16; 2]>>;
 static LAND: OnceLock<Land> = OnceLock::new();
 const GOLD: Color32 = Color32::from_rgb(255, 195, 104);
-const ACARS_TEXT: usize = 6;
+const ACARS_TEXT: &str = "ACARS-TEXT";
 
 #[derive(Default)]
 pub(super) struct View {
     pub(super) map: bool,
-    filter: usize,
+    filter: &'static str,
     diagnostics: bool,
     zoom: u8,
     center: Vec2,
-}
-fn visible(filter: usize, k: &str) -> bool {
-    match filter {
-        1 => k.starts_with("ACARS"),
-        2 => matches!(k, "PPP" | "IPv4" | "LCP" | "IPCP"),
-        3 => k == "ITL",
-        4 => k == "IRA",
-        5 => k.ends_with("GDB"),
-        ACARS_TEXT => k == "ACARS",
-        _ => true,
-    }
 }
 impl View {
     pub(super) fn show(
@@ -64,13 +53,14 @@ impl View {
                 }else {
                     let p=stats;
                     for (n,title) in [
-                        (0,"Все".to_string()),
-                        (1,format!("ACARS {}",p.acars_blocks)),
+                        ("","Все".to_string()),
+                        ("ACARS",format!("ACARS {}",p.acars_blocks)),
                         (ACARS_TEXT,format!("Текст ACARS {}",p.acars_text_blocks)),
-                        (2,format!("PPP {} · IP {}",p.ppp_frames,p.ipv4)),
-                        (3,format!("ITL {}",p.itl_frames)),
-                        (4,format!("IRA {}",p.ira_frames)),
-                        (5,format!("GDB {}",p.gdb_complete)),
+                        ("PPP",format!("PPP {} · IP {}",p.ppp_frames,p.ipv4)),
+                        ("ITL",format!("ITL {}",p.itl_frames)),
+                        ("IRA",format!("IRA {}",p.ira_frames)),
+                        ("GDB",format!("GDB {}",p.gdb_complete)),
+                        ("SBD","SBD · SMS · MSG".to_string()),
                     ] {
                         ui.selectable_value(&mut self.filter,n,title);
                     }
@@ -98,24 +88,30 @@ impl View {
             });
             let entries = {
                 let inbox = shared.lock().unwrap();
-                if self.filter == ACARS_TEXT {inbox.acars_text.clone()} else {inbox.events.clone()}
+                match self.filter {
+                    "" => inbox.events.clone(),
+                    ACARS_TEXT => inbox.acars_text.clone(),
+                    group => inbox.by_protocol.get(group).cloned().unwrap_or_default(),
+                }
             };
             ui.separator();
             if self.filter == ACARS_TEXT && entries.is_empty() {
                 ui.colored_label(DIM,"Пока нет проверенных блоков ACARS с текстом. Служебные подтверждения _d не содержат текста.");
             } else if self.filter == ACARS_TEXT && !export_sbd {
                 ui.colored_label(GOLD,"Включите «Настройки → Запись → SBD и ACARS» и снова откройте PCAP с сохранёнными данными SBD.");
-            } else if !entries.iter().any(|e|visible(self.filter,e.kind) && (e.kind!="ACARS?" || self.diagnostics)){
+            } else if !entries.iter().any(|e|e.kind!="ACARS?" || self.diagnostics){
                 ui.colored_label(DIM,format!("Нет событий в выборке. Собрано SBD {} · кадров IIP {} · пустых IMS {}",stats.sbd.sbd_complete,stats.iip_frames,stats.ims_empty));
             }
             ScrollArea::vertical().id_salt(("protocols",self.filter)).auto_shrink([false,false]).show(ui,|ui|{
-                for e in entries.iter().rev().filter(|e|visible(self.filter,e.kind) && (e.kind!="ACARS?" || self.diagnostics)){
+                for e in entries.iter().rev().filter(|e|e.kind!="ACARS?" || self.diagnostics){
                     ui.horizontal_wrapped(|ui|{
                         ui.monospace(format!("+{}.{:03}",time(e.ms),e.ms%1000));
                         ui.colored_label(if e.kind=="ACARS?"{GOLD}else{ACC},e.kind);
-                        ui.colored_label(DIM,format!("{:.6} МГц",e.hz as f64/1e6));
+                        if e.hz!=0 {ui.colored_label(DIM,format!("{:.6} МГц",e.hz as f64/1e6));}
                         let header = e.text.split_once('\n').map_or(e.text.as_str(), |(h,_)| h);
-                        let header = header.strip_prefix(e.kind).and_then(|s|s.strip_prefix(' ')).unwrap_or(header);
+                        let header = if matches!(e.kind,"ACARS"|"ACARS?"|"IPv4"|"LCP"|"IPCP"|"PPP") {
+                            header.strip_prefix(e.kind).and_then(|s|s.strip_prefix(' ')).unwrap_or(header)
+                        } else {header};
                         ui.add(Label::new(header).wrap().selectable(true));
                     });
                     if let Some((_,body)) = e.text.split_once('\n') {

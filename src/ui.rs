@@ -596,7 +596,7 @@ impl Desk {
         } else if f.extension().is_some_and(|s| s.eq_ignore_ascii_case("rdv")) {
             self.begin(Source::Replay(f));
         } else {
-            self.error = "Выберите WAV, RDV или bursts.pcap".into();
+            self.error = "Выберите WAV, RDV, bursts.pcap или network.pcap".into();
         }
     }
 
@@ -798,10 +798,10 @@ impl Desk {
                         ui.checkbox(&mut s.messages,"Текст и данные · PCAP, CSV и журналы");
                         ui.separator();
                         ui.colored_label(DIM,"Сохранять содержимое разрешённых передач");
-                        ui.checkbox(&mut s.export_gdb, "Рассылки GDB · BIN")
+                        ui.checkbox(&mut s.export_gdb, "Рассылки GDB · BIN и предпросмотр")
                             .on_hover_text("Только свои или разрешённые открытые данные. Записывает содержимое после проверки всех частей.");
-                        ui.checkbox(&mut s.export_network, "PPP и IPv4 · network.pcap")
-                            .on_hover_text("Только свои или разрешённые открытые данные. Записывает кадры LCP, IPCP и IPv4 с содержимым, до 64 МиБ.");
+                        ui.checkbox(&mut s.export_network, "PPP и IPv4 · PCAP, адреса и HEX")
+                            .on_hover_text("Только свои или разрешённые открытые данные. Сохраняет network.pcap до 64 МиБ. Включает адреса, порты и до 48 байт TCP/UDP в журнале протоколов.");
                         ui.checkbox(&mut s.export_sbd, "SBD и ACARS · PCAP, BIN и текст")
                             .on_hover_text("Для своих или разрешённых данных. Сохраняет байты SBD и показывает проверенный текст ACARS. Адрес и текст попадут в protocols.jsonl, текст также в messages.txt и messages.csv. При повторе PCAP создаётся новая папка.");
                         if !s.messages&&(s.export_sbd||s.export_gdb||s.export_network){
@@ -1016,7 +1016,15 @@ impl Desk {
         } else {
             ("Посылки", self.bursts, TEXT, "Радиопосылки без повторов")
         };
-        let voc = if self.sbd_source.is_some() {
+        let voc = if self.sbd_source.is_some() && self.inbox.lock().unwrap().stats.ppp_replayed > 0
+        {
+            (
+                "IPv4",
+                self.inbox.lock().unwrap().stats.ipv4,
+                ACC,
+                "Пакеты IPv4 из network.pcap",
+            )
+        } else if self.sbd_source.is_some() {
             (
                 "SBD",
                 self.inbox.lock().unwrap().stats.sbd.sbd_complete,
@@ -1119,7 +1127,9 @@ impl Desk {
         ui.scope_builder(UiBuilder::new().max_rect(r.shrink(8.)), |ui| {
             ui.set_clip_rect(r.shrink(4.));
             ui.horizontal_wrapped(|ui| {
-                if self.sbd_source.is_some() && !data{
+                if t.ppp_replayed>0 {
+                    ui.colored_label(ACC,format!("Кадров PPP {} · IPv4 {} · см. Протоколы → PPP",t.ppp_replayed,t.ipv4));
+                }else if self.sbd_source.is_some() && !data{
                     ui.colored_label(ACC,format!("Пакетов SBD  {}    Составных сообщений  {}",t.sbd_replayed,t.sbd.sbd_multi));
                     ui.colored_label(DIM,if inbox.export_sbd {"Экспорт BIN"} else {"Без экспорта BIN"});
                 }else if data {
@@ -1143,6 +1153,10 @@ impl Desk {
                 }
             });
             ui.horizontal_wrapped(|ui| {
+                if t.ppp_replayed>0 {
+                    ui.colored_label(DIM,format!("LCP {} · IPCP {} · время от первого пакета в файле",t.ppp_lcp,t.ppp_ipcp));
+                    return;
+                }
                 let button = ui.add_enabled(pcap.is_some(), Button::new("Wireshark").small());
                 open = button.clicked();
                 if pcap.is_some() {
@@ -1178,11 +1192,23 @@ impl Desk {
             if let Some(e) = &inbox.error {
                 ui.colored_label(RED, e);
             }
-            let entries=if !data && self.only_acars_text{&inbox.acars_text}else if !data{&inbox.entries}else if self.only_sbd{&inbox.sbd_events}else{&inbox.data};
+            let entries=if data && t.ppp_replayed>0 {
+                &inbox.events
+            } else if !data && self.only_acars_text {
+                &inbox.acars_text
+            } else if !data {
+                &inbox.entries
+            } else if self.only_sbd {
+                &inbox.sbd_events
+            } else {
+                &inbox.data
+            };
             if entries.is_empty() {
                 ui.colored_label(
                     DIM,
-                    if !data && self.only_acars_text {
+                    if t.ppp_replayed>0 {
+                        "В network.pcap находятся сетевые кадры. Откройте «Протоколы» или «Данные»."
+                    }else if !data && self.only_acars_text {
                         "Пока нет проверенных блоков ACARS с текстом. Служебные блоки _d не содержат текста."
                     }else if self.sbd_source.is_some() {
                         "Нет записей для этой вкладки"
@@ -1207,10 +1233,10 @@ impl Desk {
                         ui.horizontal_wrapped(|ui| {
                             ui.monospace(format!("+{}.{:03}", time(item.ms), item.ms % 1000));
                             ui.colored_label(ACC, item.kind);
-                            ui.colored_label(DIM, format!("{:.6} МГц", item.hz as f64 / 1e6));
-                            if data {ui.label(&item.text);}
+                            if item.hz!=0 {ui.colored_label(DIM, format!("{:.6} МГц", item.hz as f64 / 1e6));}
+                            if data && t.ppp_replayed==0 {ui.label(&item.text);}
                         });
-                        if !data{ui.add(Label::new(&item.text).selectable(true).wrap());}
+                        if !data || t.ppp_replayed>0 {ui.add(Label::new(&item.text).selectable(true).wrap());}
                         ui.separator();
                     }
                 });

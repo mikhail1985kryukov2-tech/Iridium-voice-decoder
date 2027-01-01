@@ -3,6 +3,8 @@
 //! writer receives verified SMS segments with their original addresses.
 use crate::{demod::Burst, pager::Pager, sms::Sms};
 use serde::Serialize;
+mod content;
+mod network;
 mod protocols;
 mod sbd;
 use std::{
@@ -24,6 +26,7 @@ pub struct Totals {
     pub acars_pings: u64,
     pub acars_parity_failed: u64,
     pub ppp_frames: u64,
+    pub ppp_replayed: u64,
     pub ppp_lcp: u64,
     pub ppp_ipcp: u64,
     pub ipv4: u64,
@@ -60,6 +63,7 @@ impl Totals {
             + self.isy_frames
             + self.iip_frames
             + self.sbd_replayed
+            + self.ppp_replayed
     }
     pub fn complete(&self) -> u64 {
         self.sms + self.pages + self.sbd.sbd_complete + self.gdb_complete
@@ -83,7 +87,17 @@ pub struct Inbox {
     pub data: VecDeque<Entry>,
     pub sbd_events: VecDeque<Entry>,
     pub events: VecDeque<Entry>,
+    pub by_protocol: std::collections::BTreeMap<&'static str, VecDeque<Entry>>,
     pub map: VecDeque<(u64, crate::demod::ring::Position)>,
+}
+pub fn protocol_group(kind: &'static str) -> &'static str {
+    match kind {
+        "ACARS?" => "ACARS",
+        "LCP" | "IPCP" | "IPv4" => "PPP",
+        "Часть GDB" => "GDB",
+        "SMS" | "MSG" => "SBD",
+        _ => kind,
+    }
 }
 pub type Shared = Arc<Mutex<Inbox>>;
 pub struct Collector {
@@ -281,7 +295,7 @@ impl Collector {
                 }
                 "ISY" => {
                     self.stats.isy_frames += 1;
-                    "Синхронизация · LCW и 156 символов"
+                    "Синхронизация · служебный кадр без текста"
                 }
                 "IIP" => {
                     let (_, payload) = crate::packet::strict_lcw(burst)?;
@@ -301,8 +315,16 @@ impl Collector {
                     burst,
                     "IMS",
                     format!(
-                        "Блок {}   Группа {}   Кадр {}   Слов данных {}",
-                        h.block, h.group, h.frame, h.body_words
+                        "Блок {}   Группа {}   Кадр {}   Слов данных {}{}",
+                        h.block,
+                        h.group,
+                        h.frame,
+                        h.body_words,
+                        if h.body_words == 0 {
+                            " · без сообщения"
+                        } else {
+                            ""
+                        }
                     ),
                     format!(
                         "{},{},{},{},{},,,,",
@@ -347,12 +369,14 @@ impl Collector {
                 if matches!(self.phone.class().0, "CP" | "CP-DATA" | "CP-CONT") {
                     self.stats.sms_signals += 1;
                 }
-                self.data(
-                    burst,
-                    "IDA",
-                    format!("{}   CRC OK", self.phone.class().1),
-                    ",,,,,,,,".into(),
-                );
+                let mut detail = format!("{} · CRC OK", self.phone.class().1);
+                if let Some((seq, more, len)) = self.phone.fragment() {
+                    detail.push_str(&format!(" · seq {seq} · {len} Б"));
+                    if more {
+                        detail.push_str(" · ожидается продолжение");
+                    }
+                }
+                self.data(burst, "IDA", detail, ",,,,,,,,".into());
                 Some(ida_label(self.phone.class().0))
             } else {
                 None
@@ -379,6 +403,12 @@ impl Collector {
             self.stats.sms += 1;
         }
         self.save_message(&e);
+        self.record_event(
+            burst,
+            kind,
+            e.text.clone(),
+            &serde_json::json!({"text":e.text,"complete":true}),
+        );
         let mut inbox = self.shared.lock().unwrap();
         if inbox.entries.len() >= 200 {
             inbox.entries.pop_front();

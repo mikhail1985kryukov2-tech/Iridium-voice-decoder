@@ -17,6 +17,9 @@ settings.json
 settings-dev.json
 settings-live-doppler.json
 settings-live-bands.json
+settings-021.json
+/benchmark.json
+/dist/
 session.json
 iridium-result.json
 messages-status.*

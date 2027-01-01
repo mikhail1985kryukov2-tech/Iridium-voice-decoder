@@ -194,6 +194,7 @@ fn run(
                 use crate::trace::Record;
                 match packet {
                     Record::Sbd(pdu) => inbox.replay_packet(&b, &pdu),
+                    Record::Ppp(frame, stamp) => inbox.replay_ppp(&b, frame, stamp),
                     Record::Network(frame, stamp) => {
                         inbox.epoch_us = stamp.saturating_sub((time * 1e6).round() as u64);
                         inbox.network(&b, &frame);

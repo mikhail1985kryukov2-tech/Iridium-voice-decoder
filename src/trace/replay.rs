@@ -67,6 +67,7 @@ impl Legacy {
 pub enum Record {
     Sbd(Vec<u8>),
     Network([u8; 39], u64),
+    Ppp(crate::ppp::Frame, u64),
     System(String),
 }
 #[derive(Deserialize)]
@@ -146,12 +147,16 @@ pub fn read_pcap(
     let mut reader = BufReader::new(file);
     let mut header = [0u8; 24];
     reader.read_exact(&mut header)?;
-    if header != HEADER {
-        return Err(invalid("Нужен bursts.pcap программы Iridium voice decoder"));
+    let network = header == crate::ppp::PCAP_HEADER && !only_sbd;
+    if header != HEADER && !network {
+        return Err(invalid(
+            "Нужен bursts.pcap или network.pcap программы Iridium voice decoder",
+        ));
     }
     let mut buf = vec![0; SNAPLEN];
     let mut left = len - 24;
     let mut last_us = 0;
+    let mut origin = None;
     let mut count = 0;
     while left > 0 {
         if stop.load(Ordering::Acquire) {
@@ -165,6 +170,30 @@ pub fn read_pcap(
         }
         reader.read_exact(&mut buf[..size])?;
         left -= 16 + size as u64;
+        if network {
+            let sec = u32::from_le_bytes(h[..4].try_into().unwrap());
+            let us = u32::from_le_bytes(h[4..8].try_into().unwrap());
+            let stamp = u64::from(sec) * 1_000_000 + u64::from(us);
+            let start = *origin.get_or_insert(stamp);
+            if us >= 1_000_000 || stamp < start + last_us || stamp - start > 86_400_000_000 {
+                return Err(invalid("Проверьте время в network.pcap"));
+            }
+            let frame = crate::ppp::from_capture(&buf[..size]).ok_or_else(|| {
+                invalid("Повреждён или не поддерживается кадр PPP в network.pcap")
+            })?;
+            last_us = stamp - start;
+            receive(
+                &Burst {
+                    time: last_us as f64 / 1e6,
+                    hz: 0,
+                    confidence: 0,
+                    bits: String::new(),
+                },
+                Record::Ppp(frame, stamp),
+            );
+            count += 1;
+            continue;
+        }
         let Some(json) = json_body(&buf[..size])? else {
             continue;
         };
@@ -218,6 +247,9 @@ pub fn read_pcap(
             data,
         );
         count += 1;
+    }
+    if count == 0 && network {
+        return Err(invalid("В network.pcap нет кадров PPP"));
     }
     if count == 0 && !only_sbd {
         return Err(invalid("В PCAP нет сохранённых байтов SBD, IIP или системных полей IRA/ITL. Меток частоты недостаточно."));
